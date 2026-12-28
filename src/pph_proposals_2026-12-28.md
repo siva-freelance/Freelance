@@ -5,8 +5,8 @@ PeoplePerHour does not expose client emails—review each draft below and submit
 ## Actionable Proposals (5)
 
 ### 1. [HIGH | Score 94] Full-Stack E-commerce Website Development
-- **Budget:** USD 2000 | **Proposals:** 76 | **Country:** United Kingdom
-- **Reason:** Budget ~$2000 | 76 proposals | Stack: Next.js, React, TypeScript, Tailwind CSS, Supabase
+- **Budget:** USD 2000 | **Proposals:** 77 | **Country:** United Kingdom
+- **Reason:** Budget ~$2000 | 77 proposals | Stack: Next.js, React, TypeScript, Tailwind CSS, Supabase
 - **Project URL:** https://www.peopleperhour.com/freelance-jobs/technology-programming/website-development/full-stack-e-commerce-website-development-4535828
 
 ```text
@@ -23,8 +23,8 @@ Siva
 ```
 
 ### 2. [HIGH | Score 92] Club app for Android and iOS
-- **Budget:** GBP 949 | **Proposals:** 54 | **Country:** United Kingdom
-- **Reason:** Budget ~$1205 | 54 proposals | Stack: React, mobile app MVP planning
+- **Budget:** GBP 949 | **Proposals:** 57 | **Country:** United Kingdom
+- **Reason:** Budget ~$1205 | 57 proposals | Stack: React, mobile app MVP planning
 - **Project URL:** https://www.peopleperhour.com/freelance-jobs/technology-programming/mobile-app-development/club-app-for-android-and-ios-4535884
 
 ```text
@@ -41,8 +41,8 @@ Siva
 ```
 
 ### 3. [HIGH | Score 89] Website design and migration
-- **Budget:** EUR 1000 | **Proposals:** 124 | **Country:** United Kingdom
-- **Reason:** Budget ~$1080 | 124 proposals | Stack: WordPress, Hostinger, SEO, AI search optimization
+- **Budget:** EUR 1000 | **Proposals:** 125 | **Country:** United Kingdom
+- **Reason:** Budget ~$1080 | 125 proposals | Stack: WordPress, Hostinger, SEO, AI search optimization
 - **Project URL:** https://www.peopleperhour.com/freelance-jobs/technology-programming/website-development/website-design-and-migration-4535700
 
 ```text
@@ -59,8 +59,8 @@ Siva
 ```
 
 ### 4. [HIGH | Score 84] Website Development and Full-Stack Web Application Development
-- **Budget:** USD 500 | **Proposals:** 77 | **Country:** United Kingdom
-- **Reason:** Budget ~$500 | 77 proposals | Stack: React, PostgreSQL, Node.js, Python, REST APIs
+- **Budget:** USD 500 | **Proposals:** 80 | **Country:** United Kingdom
+- **Reason:** Budget ~$500 | 80 proposals | Stack: React, PostgreSQL, Node.js, Python, REST APIs
 - **Project URL:** https://www.peopleperhour.com/freelance-jobs/technology-programming/website-development/website-development-and-full-stack-web-application-developme-4535887
 
 ```text
@@ -77,8 +77,8 @@ Siva
 ```
 
 ### 5. [MEDIUM | Score 72] copy my website
-- **Budget:** GBP 498 | **Proposals:** 95 | **Country:** United Kingdom
-- **Reason:** Budget ~$632 | 95 proposals | Stack: WordPress, WooCommerce
+- **Budget:** GBP 498 | **Proposals:** 98 | **Country:** United Kingdom
+- **Reason:** Budget ~$632 | 98 proposals | Stack: WordPress, WooCommerce
 - **Project URL:** https://www.peopleperhour.com/freelance-jobs/technology-programming/e-commerce-cms-development/copy-my-website-4535882
 
 ```text
@@ -98,8 +98,8 @@ Siva
 
 - **PHARMACY WEBSITE AND APP** (GBP 250, 59 props) — Scope far exceeds budget (GBP 250 for web + iOS/Android pharmacy)
 - **Fix a PHP contact form validation bug** (USD 50, 69 props) — Low budget (USD 50)
-- **Shopify Website Completion & Store Setup** (GBP 30, 72 props) — Low budget (GBP 30)
+- **Shopify Website Completion & Store Setup** (GBP 30, 74 props) — Low budget (GBP 30)
 - **Upload my website to the domain name ** (USD 80, 69 props) — Low budget (USD 80)
-- **Website Updates** (GBP 100, 88 props) — Low budget (GBP 100)
+- **Website Updates** (GBP 100, 89 props) — Low budget (GBP 100)
 - **Backlink Connection platform beta testing** (GBP 20, 6 props) — Security/location-gated or low-fit brief
 - **hosting uk have been hacked and i cant log in to my system** (GBP 176, 47 props) — Security/location-gated or low-fit brief

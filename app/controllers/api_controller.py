@@ -1,87 +1,70 @@
-"""FastAPI dependency container and REST API controller using validated DTOs."""
+"""REST API controller exposing streamlined search, outreach, idea, and local lead-gen endpoints."""
 
 import http.client
 import imaplib
 import smtplib
 from urllib.error import HTTPError, URLError
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Request
-from pymongo.errors import PyMongoError
+from fastapi import APIRouter, Body, Depends, HTTPException, Query
 
 from app.config.settings import Settings
+from app.controllers.deps import (
+    collect_health_counts,
+    get_business_search_service,
+    get_idea_service,
+    get_lead_repo,
+    get_leadgen_service,
+    get_md_sync_service,
+    get_mongo_dep,
+    get_outreach_service,
+    get_playbook_repo,
+    get_pph_service,
+    get_sent_repo,
+    get_settings_dep,
+)
 from app.models.database import MongoManager
 from app.models.dtos import (
     FollowupsResponseDTO,
     HealthResponseDTO,
+    IdeaCreateDTO,
+    IdeaResponseDTO,
+    IdeaStatusUpdateDTO,
     JobProposalDTO,
-    JobScanRequestDTO,
-    JobScanResponseDTO,
     LeadCreateDTO,
     LeadResponseDTO,
     LeadStatusUpdateDTO,
+    LocalLeadGenCreateDTO,
+    LocalLeadGenResponseDTO,
+    LocalLeadGenUpdateDTO,
     ManualProjectsImportRequestDTO,
     ManualProjectsImportResponseDTO,
-    MdSyncResponseDTO,
     PlaybookDTO,
     ReplyCheckResponseDTO,
+    SearchSendRequestDTO,
+    SendApprovedRequestDTO,
     SendBatchRequestDTO,
     SendBatchResponseDTO,
     SentMailListResponseDTO,
-    SourceCatalogItemDTO,
+    UnifiedSearchResponseDTO,
 )
-from app.models.repositories import LeadRepository, PlaybookRepository, PphRepository, SentMailRepository
+from app.models.repositories import LeadRepository, PlaybookRepository, SentMailRepository
+from app.services.business_search_service import BusinessSearchService
+from app.services.idea_service import IdeaService
+from app.services.local_leadgen_service import LocalLeadGenService
 from app.services.md_sync_service import MdSyncService
 from app.services.outreach_service import OutreachService
 from app.services.pph_service import PphService
-from app.views.serializers import serialize_lead, serialize_proposal
+from app.views.serializers import (
+    serialize_idea,
+    serialize_lead,
+    serialize_local_leadgen,
+    serialize_proposal,
+    serialize_sent_item,
+)
+
+from pymongo.errors import PyMongoError
 
 router = APIRouter()
-
-
-def get_settings_dep(request: Request) -> Settings:
-    return request.app.state.settings
-
-
-def get_mongo_dep(request: Request) -> MongoManager:
-    return request.app.state.mongo
-
-
-def get_lead_repo(mongo: MongoManager = Depends(get_mongo_dep)) -> LeadRepository:
-    return LeadRepository(mongo.connect())
-
-
-def get_pph_repo(mongo: MongoManager = Depends(get_mongo_dep)) -> PphRepository:
-    return PphRepository(mongo.connect())
-
-
-def get_sent_repo(mongo: MongoManager = Depends(get_mongo_dep)) -> SentMailRepository:
-    return SentMailRepository(mongo.connect())
-
-
-def get_playbook_repo(mongo: MongoManager = Depends(get_mongo_dep)) -> PlaybookRepository:
-    return PlaybookRepository(mongo.connect())
-
-
-def get_pph_service(
-    settings: Settings = Depends(get_settings_dep),
-    repo: PphRepository = Depends(get_pph_repo),
-) -> PphService:
-    return PphService(settings=settings, repo=repo)
-
-
-def get_outreach_service(
-    settings: Settings = Depends(get_settings_dep),
-    lead_repo: LeadRepository = Depends(get_lead_repo),
-    sent_repo: SentMailRepository = Depends(get_sent_repo),
-) -> OutreachService:
-    return OutreachService(settings=settings, lead_repo=lead_repo, sent_repo=sent_repo)
-
-
-def get_md_sync_service(
-    settings: Settings = Depends(get_settings_dep),
-    lead_repo: LeadRepository = Depends(get_lead_repo),
-) -> MdSyncService:
-    return MdSyncService(md_dir=settings.root_dir / "mdFiles", lead_repo=lead_repo)
 
 
 @router.get("/health", response_model=HealthResponseDTO, tags=["System"])
@@ -91,15 +74,7 @@ def health(
 ) -> HealthResponseDTO:
     """Readiness probe checking MongoDB connectivity and repository counts."""
     try:
-        mongo.ping()
-        db = mongo.connect()
-        counts = {
-            "leads": LeadRepository(db).count_total(),
-            "pph_projects": PphRepository(db).count_projects(),
-            "pph_proposals": PphRepository(db).count_proposals(),
-            "sent_mail": SentMailRepository(db).count_summary()["total"],
-            "playbooks": PlaybookRepository(db).count_total(),
-        }
+        counts = collect_health_counts(mongo)
         return HealthResponseDTO(
             status="ok",
             app_name=settings.app_name,
@@ -145,43 +120,119 @@ def upsert_lead(
 def update_lead_status(
     lead_key: str,
     payload: LeadStatusUpdateDTO,
-    repo: LeadRepository = Depends(get_lead_repo),
+    service: OutreachService = Depends(get_outreach_service),
 ) -> dict:
     """Update a lead's pipeline status and notes."""
-    fields: dict[str, str] = {"status": payload.status}
-    if payload.reply_notes is not None:
-        fields["reply_notes"] = payload.reply_notes
-    if payload.next_step is not None:
-        fields["next_step"] = payload.next_step
-    updated = repo.update_fields(lead_key, fields)
-    if updated is None:
-        raise HTTPException(status_code=404, detail=f"Lead '{lead_key}' not found.")
-    return serialize_lead(updated)
-
-
-@router.post("/api/leads/sync-md", response_model=MdSyncResponseDTO, tags=["Leads"])
-def sync_md_leads(service: MdSyncService = Depends(get_md_sync_service)) -> dict:
-    """Parse mdFiles/ lead markdown batches straight into MongoDB (no CSV)."""
-    return service.sync_all()
-
-
-@router.get("/api/sources", response_model=list[SourceCatalogItemDTO], tags=["Job Discovery"])
-def list_discovery_sources(service: PphService = Depends(get_pph_service)) -> list[SourceCatalogItemDTO]:
-    """Return automatic and manual freelance platform catalog."""
-    return service.get_source_catalog()
-
-
-@router.post("/api/jobs/scan", response_model=JobScanResponseDTO, tags=["Job Discovery"])
-@router.post("/api/pph/scan", response_model=JobScanResponseDTO, tags=["PeoplePerHour"])
-def scan_job_sources(
-    payload: JobScanRequestDTO,
-    service: PphService = Depends(get_pph_service),
-) -> JobScanResponseDTO:
-    """Scan PeoplePerHour and/or Twine UK/US freelance jobs directly into MongoDB."""
     try:
-        return service.scan_and_store(request=payload)
-    except (HTTPError, URLError, http.client.HTTPException, TimeoutError, ValueError, RuntimeError) as exc:
+        updated = service.update_lead_status(lead_key, payload)
+        return serialize_lead(updated)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/api/search", response_model=UnifiedSearchResponseDTO, tags=["Unified Search"])
+def unified_search(
+    pph_service: PphService = Depends(get_pph_service),
+    md_service: MdSyncService = Depends(get_md_sync_service),
+    agent_service: BusinessSearchService = Depends(get_business_search_service),
+) -> dict:
+    """Parameter-free search: discovers leads across SOURCE_CATALOG + mdFiles + OSM, saves to MongoDB, and drafts email templates."""
+    try:
+        res = agent_service.run_unified_search(pph_service=pph_service, md_sync_service=md_service)
+    except (HTTPError, URLError, http.client.HTTPException, TimeoutError, OSError, ValueError, RuntimeError) as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+    res["leads"] = [serialize_lead(d) for d in res.get("leads", [])]
+    res["proposals"] = [serialize_proposal(p) for p in res.get("proposals", [])]
+    return res
+
+
+@router.post("/api/search/send", response_model=SendBatchResponseDTO, tags=["Unified Search"])
+def send_discovered_leads(
+    payload: SearchSendRequestDTO = Body(default_factory=SearchSendRequestDTO),
+    service: OutreachService = Depends(get_outreach_service),
+) -> dict:
+    """Preview (approved=false default) or send stored email templates to respective DB client(s) when approved=true."""
+    try:
+        return service.send_search_leads(
+            lead_key=payload.lead_key,
+            batch=payload.batch,
+            limit=payload.limit,
+            signature=payload.signature,
+            approved=payload.approved,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except (smtplib.SMTPException, OSError) as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@router.post("/api/getIdea", response_model=IdeaResponseDTO, status_code=201, tags=["Idea Discovery"])
+def create_or_evaluate_idea(
+    payload: IdeaCreateDTO,
+    service: IdeaService = Depends(get_idea_service),
+) -> dict:
+    """Evaluate a problem through TrustMRR, Flippa multiples, and IdeaBrowser validation steps in MongoDB."""
+    return serialize_idea(service.create_or_evaluate(payload))
+
+
+@router.get("/api/getIdea", response_model=list[IdeaResponseDTO], tags=["Idea Discovery"])
+def list_ideas(
+    status: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+    service: IdeaService = Depends(get_idea_service),
+) -> list[dict]:
+    """List saved problem-first venture evaluations from MongoDB."""
+    return [serialize_idea(doc) for doc in service.list_ideas(status=status, limit=limit)]
+
+
+@router.patch("/api/getIdea/{idea_key:path}", response_model=IdeaResponseDTO, tags=["Idea Discovery"])
+def update_idea_status(
+    idea_key: str,
+    payload: IdeaStatusUpdateDTO,
+    service: IdeaService = Depends(get_idea_service),
+) -> dict:
+    """Update validation status, chosen angle, or notes for a saved idea."""
+    try:
+        return serialize_idea(service.update_idea(idea_key, payload))
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
+@router.post("/api/localLeadGen", response_model=LocalLeadGenResponseDTO, status_code=201, tags=["Local LeadGen"])
+def create_local_leadgen_plan(
+    payload: LocalLeadGenCreateDTO,
+    service: LocalLeadGenService = Depends(get_leadgen_service),
+) -> dict:
+    """Run the 6-step US town service lead-gen site builder & $1,000/mo revenue tracker into MongoDB."""
+    return serialize_local_leadgen(service.create_plan(payload))
+
+
+@router.get("/api/localLeadGen", response_model=list[LocalLeadGenResponseDTO], tags=["Local LeadGen"])
+def list_local_leadgen_plans(
+    status: str | None = Query(default=None),
+    limit: int = Query(default=50, ge=1, le=200),
+    service: LocalLeadGenService = Depends(get_leadgen_service),
+) -> list[dict]:
+    """List local rank-and-rent site plans and partner call deals stored in MongoDB."""
+    return [serialize_local_leadgen(doc) for doc in service.list_plans(status=status, limit=limit)]
+
+
+@router.patch("/api/localLeadGen/{site_key:path}", response_model=LocalLeadGenResponseDTO, tags=["Local LeadGen"])
+def update_local_leadgen_plan(
+    site_key: str,
+    payload: LocalLeadGenUpdateDTO,
+    service: LocalLeadGenService = Depends(get_leadgen_service),
+) -> dict:
+    """Update domain purchase, GSC indexing, free trial calls, or flat-fee monthly rental status."""
+    try:
+        return serialize_local_leadgen(service.update_plan(site_key, payload))
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
 
 
 @router.post("/api/jobs/import", response_model=ManualProjectsImportResponseDTO, tags=["Job Discovery"])
@@ -189,12 +240,11 @@ def import_manual_jobs(
     payload: ManualProjectsImportRequestDTO,
     service: PphService = Depends(get_pph_service),
 ) -> ManualProjectsImportResponseDTO:
-    """Validate and import manually collected projects directly to MongoDB (replaces CSV import)."""
+    """Validate and import manually collected projects from gated boards directly to MongoDB."""
     return service.import_manual_projects(payload)
 
 
 @router.get("/api/jobs/proposals", response_model=list[JobProposalDTO], tags=["Job Discovery"])
-@router.get("/api/pph/proposals", response_model=list[JobProposalDTO], tags=["PeoplePerHour"])
 def list_job_proposals(
     tier: str | None = Query(default=None),
     source: str | None = Query(default=None),
@@ -218,7 +268,27 @@ def send_outreach_batch(
             limit=payload.limit,
             signature=payload.signature,
             dry_run=payload.dry_run,
+            approved=payload.approved,
         )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except (smtplib.SMTPException, OSError) as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+@router.post("/api/outreach/send-approved", response_model=SendBatchResponseDTO, tags=["Outreach"])
+def send_approved_outreach(
+    payload: SendApprovedRequestDTO,
+    service: OutreachService = Depends(get_outreach_service),
+) -> dict:
+    """Send exactly one previously reviewed lead email after explicit approval."""
+    try:
+        return service.send_approved_lead(
+            lead_key=payload.lead_key,
+            signature=payload.signature,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except (smtplib.SMTPException, OSError) as exc:
@@ -242,7 +312,10 @@ def list_sent_mail(
     repo: SentMailRepository = Depends(get_sent_repo),
 ) -> dict:
     """Return sent email summary and recent tracking records from MongoDB."""
-    return {"summary": repo.count_summary(), "items": repo.list_recent(limit=limit)}
+    return {
+        "summary": repo.count_summary(),
+        "items": [serialize_sent_item(item) for item in repo.list_recent(limit=limit)],
+    }
 
 
 @router.get("/api/outreach/followups", response_model=FollowupsResponseDTO, tags=["Outreach"])

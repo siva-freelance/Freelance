@@ -1,4 +1,4 @@
-"""Settings loader combining pyproject.toml ([tool.freelance_app]) and .env secrets."""
+"""Settings loader combining pyproject.toml ([tool.freelance_app]) and .env values."""
 
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -78,6 +78,27 @@ class Settings:
     pph_default_days: int
     pph_countries: tuple[str, ...]
     root_dir: Path
+    wwr_source_url: str = "https://weworkremotely.com/categories/remote-programming-jobs.rss"
+    wwr_fullstack_rss_url: str = "https://weworkremotely.com/categories/remote-full-stack-programming-jobs.rss"
+    yc_oss_source_url: str = "https://yc-oss.github.io/api/companies/all.json"
+    overpass_api_url: str = "https://overpass-api.de/api/interpreter"
+    photon_api_url: str = "https://photon.komoot.io/api"
+    geoapify_places_url: str = "https://api.geoapify.com/v2/places"
+    geoapify_api_key: str = field(default="", repr=False)
+    trustmrr_base_url: str = "https://trustmrr.com/api/v1/startups"
+    trustmrr_discovery_url: str = "https://trustmrr.com/api/ai/discovery"
+    trustmrr_api_key: str = field(default="", repr=False)
+    reddit_oauth_token: str = field(default="", repr=False)
+    freelancer_oauth_token: str = field(default="", repr=False)
+    producthunt_token: str = field(default="", repr=False)
+    twilio_phone_number: str = ""
+    leadgen_forward_to_phone: str = ""
+    external_user_agent: str = "FreelanceOutreachMVC/0.1 (personal research tool)"
+    search_cities: tuple[str, ...] = ("Chennai", "Bengaluru")
+    search_business_types: tuple[str, ...] = ("clinics", "cafes")
+    search_service: str = "Websites, AI automation, Software Development"
+    search_offer: str = "landing page in 5 days, ₹8,000–15,000"
+    search_limit_per_city: int = 10
 
 
 def _build_mongo_uri(raw_uri: str, user: str, password: str) -> str:
@@ -133,4 +154,25 @@ def get_settings(
         pph_default_days=int(cfg.get("pph_default_days", 30)),
         pph_countries=tuple(cfg.get("pph_countries", ["United Kingdom", "United States"])),
         root_dir=ROOT_DIR,
+        wwr_source_url=str(cfg.get("wwr_source_url", "https://weworkremotely.com/categories/remote-programming-jobs.rss")),
+        wwr_fullstack_rss_url=str(cfg.get("wwr_fullstack_rss_url", "https://weworkremotely.com/categories/remote-full-stack-programming-jobs.rss")),
+        yc_oss_source_url=str(cfg.get("yc_oss_source_url", "https://yc-oss.github.io/api/companies/all.json")),
+        overpass_api_url=str(cfg.get("overpass_api_url", "https://overpass-api.de/api/interpreter")),
+        photon_api_url=str(cfg.get("photon_api_url", "https://photon.komoot.io/api")),
+        geoapify_places_url=str(cfg.get("geoapify_places_url", "https://api.geoapify.com/v2/places")),
+        geoapify_api_key=os.environ.get("GEOAPIFY_API_KEY", "").strip(),
+        trustmrr_base_url=str(cfg.get("trustmrr_base_url", "https://trustmrr.com/api/v1/startups")),
+        trustmrr_discovery_url=str(cfg.get("trustmrr_discovery_url", "https://trustmrr.com/api/ai/discovery")),
+        trustmrr_api_key=os.environ.get("TRUSTMRR_API_KEY", "").strip(),
+        reddit_oauth_token=os.environ.get("REDDIT_OAUTH_TOKEN", "").strip(),
+        freelancer_oauth_token=os.environ.get("FREELANCER_OAUTH_TOKEN", "").strip(),
+        producthunt_token=os.environ.get("PRODUCTHUNT_TOKEN", "").strip(),
+        twilio_phone_number=os.environ.get("TWILIO_PHONE_NUMBER", "").strip(),
+        leadgen_forward_to_phone=os.environ.get("LEADGEN_FORWARD_TO_PHONE", "").strip(),
+        external_user_agent=str(cfg.get("external_user_agent", "FreelanceOutreachMVC/0.1 (personal research tool)")),
+        search_cities=tuple(cfg.get("search_cities", ["Chennai", "Bengaluru"])),
+        search_business_types=tuple(cfg.get("search_business_types", ["clinics", "cafes"])),
+        search_service=str(cfg.get("search_service", "Websites, AI automation, Software Development")),
+        search_offer=str(cfg.get("search_offer", "landing page in 5 days, ₹8,000–15,000")),
+        search_limit_per_city=int(cfg.get("search_limit_per_city", 10)),
     )

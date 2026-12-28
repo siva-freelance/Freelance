@@ -1,35 +1,39 @@
-"""Multi-source freelance job scanning (PeoplePerHour + Twine), manual DTO import, and proposal drafting."""
+"""Unified multi-source discovery across all 16 SOURCE_CATALOG sites, manual DTOs, and proposals."""
 
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import contextvars
 from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from html.parser import HTMLParser
 import http.client
+import json
 from json import JSONDecoder
-import random
+import logging
 import re
-import time
-from typing import Any, Callable
+from typing import Any, Callable, Literal
 from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin
-from urllib.request import Request, urlopen
+import xml.etree.ElementTree as ET
 
 from pydantic import ValidationError
 
 from app.config.settings import Settings
 from app.models.dtos import (
-    JobScanRequestDTO,
-    JobScanResponseDTO,
     ManualProjectsImportRequestDTO,
     ManualProjectsImportResponseDTO,
     ProjectListingDTO,
     SourceCatalogItemDTO,
-    SourceStatusDTO,
+    SourceCatalogStatusDTO,
     is_safe_http_url,
     normalize_country_value,
 )
-from app.models.repositories import PphRepository
+from app.models.repositories import LeadRepository, PphRepository
+from app.services.correlation import log_event
+from app.services.http_client import HostCooldownTracker, safe_http_request
+
+logger = logging.getLogger("freelance_mvc")
 
 STATE_MARKER = "window.PPHReact.initialState="
-COUNTRIES = {"uk": "United Kingdom", "us": "United States"}
 ALLOWED_PROJECT_TYPES = {"fixed_price", "hourly", "contract", "freelance", "project"}
 CLOSED_STATUSES = {"closed", "expired", "filled", "inactive"}
 FULL_TIME_TERMS = re.compile(
@@ -42,7 +46,17 @@ SKIP_TERMS = re.compile(
     r"cant log in|can't log in|reset password)\b",
     re.IGNORECASE,
 )
-FX_TO_USD = {"USD": 1.0, "$": 1.0, "GBP": 1.27, "£": 1.27, "EUR": 1.08, "€": 1.08}
+FX_TO_USD = {
+    "USD": 1.0,
+    "$": 1.0,
+    "GBP": 1.27,
+    "£": 1.27,
+    "EUR": 1.08,
+    "€": 1.08,
+    "CAD": 0.72,
+    "AUD": 0.65,
+    "INR": 0.012,
+}
 TECH_SIGNALS = [
     ("next.js", "Next.js"),
     ("react", "React"),
@@ -132,27 +146,33 @@ class ListingCardParser(HTMLParser):
 
 
 def parse_posted_at(value: str | None) -> datetime | None:
-    """Parse ISO-8601 date/datetime strings into UTC-aware datetimes."""
+    """Parse ISO-8601 or RFC-2822 dates into UTC-aware datetimes."""
     if not isinstance(value, str) or not value.strip():
         return None
+    raw = value.strip()
     try:
-        posted_at = datetime.fromisoformat(value.strip())
+        posted_at = datetime.fromisoformat(raw.replace("Z", "+00:00"))
     except ValueError:
-        return None
+        try:
+            posted_at = parsedate_to_datetime(raw)
+        except (TypeError, ValueError):
+            return None
+        if posted_at is None:
+            return None
     if posted_at.tzinfo is None:
         posted_at = posted_at.replace(tzinfo=timezone.utc)
-    return posted_at
+    return posted_at.astimezone(timezone.utc)
 
 
 def country_in_listing(text: str) -> str:
-    if re.search(r"\b(?:United Kingdom|Great Britain|UK|U\.K\.)\b", text, re.IGNORECASE):
-        return COUNTRIES["uk"]
+    if re.search(r"\b(?:United Kingdom|Great Britain|UK|U\.K\.|London)\b", text, re.IGNORECASE):
+        return "United Kingdom"
     if re.search(
-        r"\b(?:United States(?: of America)?|USA|U\.S\.A\.|US[- ]based|U\.S\.-based)\b",
+        r"\b(?:United States(?: of America)?|USA|U\.S\.A\.|US[- ]based|U\.S\.-based|US Only|North America|Anywhere)\b",
         text,
         re.IGNORECASE,
     ):
-        return COUNTRIES["us"]
+        return "United States"
     return ""
 
 
@@ -203,71 +223,89 @@ def check_listing_eligibility(
     return True, ""
 
 
+def build_source_catalog(settings: Settings) -> list[SourceCatalogItemDTO]:
+    """Return all 16 discovery platforms matching baseline SOURCE_CATALOG without touching DB."""
+    return [
+        SourceCatalogItemDTO(name="PeoplePerHour", url=settings.pph_source_url, mode="automatic", note="Live embedded state scanner"),
+        SourceCatalogItemDTO(name="Twine", url=settings.twine_source_url, mode="automatic", note="Live job card scanner"),
+        SourceCatalogItemDTO(name="We Work Remotely", url=settings.wwr_source_url, mode="automatic", note="Public programming + full-stack RSS feeds filtered for contract/freelance"),
+        SourceCatalogItemDTO(name="Y Combinator companies", url="https://www.ycombinator.com/companies", mode="automatic_feed", note="Public yc-oss company JSON discovery feed"),
+        SourceCatalogItemDTO(name="Reddit r/forhire", url="https://www.reddit.com/r/forhire/", mode="oauth_optional", note="Public RSS/JSON retired; uses REDDIT_OAUTH_TOKEN or manual review"),
+        SourceCatalogItemDTO(name="Freelancer.com", url="https://www.freelancer.com/jobs/", mode="oauth_optional", note="Uses FREELANCER_OAUTH_TOKEN or import via POST /api/jobs/import"),
+        SourceCatalogItemDTO(name="Product Hunt", url="https://www.producthunt.com/", mode="oauth_optional", note="Uses PRODUCTHUNT_TOKEN GraphQL lookup or manual review"),
+        SourceCatalogItemDTO(name="Fiverr", url="https://www.fiverr.com/categories/programming-tech", mode="manual_dto", note="Seller-account/Cloudflare gated; import briefs via POST /api/jobs/import"),
+        SourceCatalogItemDTO(name="Upwork", url="https://www.upwork.com/nx/search/jobs/", mode="manual_dto", note="Account/Cloudflare gated; import briefs via POST /api/jobs/import"),
+        SourceCatalogItemDTO(name="Contra", url="https://contra.com/opportunities", mode="manual_dto", note="Account required; import briefs via POST /api/jobs/import"),
+        SourceCatalogItemDTO(name="Hubstaff Talent", url="https://hubstafftalent.net", mode="manual_review", note="Cloudflare/directory gated; review manually"),
+        SourceCatalogItemDTO(name="Guru", url="https://www.guru.com/d/jobs/", mode="manual_dto", note="Cloudflare/account gated; import via POST /api/jobs/import"),
+        SourceCatalogItemDTO(name="Indie Hackers", url="https://www.indiehackers.com/", mode="manual_discovery", note="Founder community; manual discovery"),
+        SourceCatalogItemDTO(name="Workana", url="https://www.workana.com/jobs?category=it-programming", mode="manual_dto", note="Cloudflare/account gated; import via POST /api/jobs/import"),
+        SourceCatalogItemDTO(name="LinkedIn Services", url="https://www.linkedin.com/services/", mode="manual_discovery", note="Login gated; manual outreach discovery"),
+        SourceCatalogItemDTO(name="Crunchbase", url="https://www.crunchbase.com/discover/organization.companies", mode="manual_discovery", note="Cloudflare/subscription gated; manual discovery"),
+    ]
+
+
 class PphService:
-    """Scans PeoplePerHour & Twine, handles manual DTO imports, scores projects, and persists to MongoDB."""
+    """Discovers leads & freelance jobs across all 16 SOURCE_CATALOG websites and persists to MongoDB."""
 
     def __init__(
         self,
         settings: Settings,
         repo: PphRepository,
-        fetcher: Callable[[str, int, int], str] | None = None,
+        fetcher: Callable[..., str] | None = None,
+        lead_repo: LeadRepository | None = None,
     ) -> None:
         self._settings = settings
         self._repo = repo
-        self._fetcher = fetcher or self._default_fetch_url
+        self._lead_repo = lead_repo
+        self._cooldowns = HostCooldownTracker(cooldown_seconds=120)
+        self._fetcher = fetcher
 
-    def get_source_catalog(self) -> list[SourceCatalogItemDTO]:
-        """Return all 16 automatic and manual discovery platforms matching baseline catalog."""
-        return [
-            SourceCatalogItemDTO(name="PeoplePerHour", url=self._settings.pph_source_url, mode="automatic"),
-            SourceCatalogItemDTO(name="Twine", url=self._settings.twine_source_url, mode="automatic"),
-            SourceCatalogItemDTO(name="Fiverr", url="https://www.fiverr.com/categories/programming-tech", mode="manual_dto", note="Client briefs require seller account; import via POST /api/jobs/import"),
-            SourceCatalogItemDTO(name="Upwork", url="https://www.upwork.com/nx/search/jobs/", mode="manual_dto", note="Public page may require account filters; import via POST /api/jobs/import"),
-            SourceCatalogItemDTO(name="Contra", url="https://contra.com/opportunities", mode="manual_dto", note="Account required"),
-            SourceCatalogItemDTO(name="Hubstaff Talent", url="https://hubstafftalent.net", mode="manual_review", note="Browse-jobs link needs checking"),
-            SourceCatalogItemDTO(name="Guru", url="https://www.guru.com/d/jobs/", mode="manual_dto", note="Listing access may be restricted; import via POST /api/jobs/import"),
-            SourceCatalogItemDTO(name="Freelancer.com", url="https://www.freelancer.com/jobs/", mode="manual_dto", note="Country/date not reliable in listing"),
-            SourceCatalogItemDTO(name="Indie Hackers", url="https://www.indiehackers.com/", mode="manual_discovery", note="Founder discovery; not a job board"),
-            SourceCatalogItemDTO(name="Reddit r/forhire", url="https://www.reddit.com/r/forhire/", mode="manual_discovery", note="Review [Hiring] threads directly"),
-            SourceCatalogItemDTO(name="Workana", url="https://www.workana.com/jobs?category=it-programming", mode="manual_dto", note="Account required"),
-            SourceCatalogItemDTO(name="We Work Remotely", url="https://weworkremotely.com/categories/remote-full-stack-programming-jobs", mode="manual_review", note="Mixed employment and contract posts"),
-            SourceCatalogItemDTO(name="Product Hunt", url="https://www.producthunt.com/", mode="manual_discovery", note="Founder discovery"),
-            SourceCatalogItemDTO(name="Y Combinator companies", url="https://www.ycombinator.com/companies", mode="manual_discovery", note="Founder discovery"),
-            SourceCatalogItemDTO(name="LinkedIn Services", url="https://www.linkedin.com/services/", mode="manual_discovery", note="Client discovery/account"),
-            SourceCatalogItemDTO(name="Crunchbase", url="https://www.crunchbase.com/discover/organization.companies", mode="manual_discovery", note="Company discovery; access may be restricted"),
-        ]
+    def _target_countries(self, country_filter: str) -> set[str]:
+        configured = tuple(self._settings.pph_countries) or ("United Kingdom", "United States")
+        if country_filter == "uk":
+            return {"United Kingdom"}
+        if country_filter == "us":
+            return {"United States"}
+        return set(configured)
 
-    @staticmethod
-    def _default_fetch_url(url: str, timeout_seconds: int, max_attempts: int) -> str:
-        request = Request(
+    def _fetch(
+        self,
+        url: str,
+        *,
+        method: str = "GET",
+        data: bytes | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> str:
+        """Execute SSRF-safe bounded HTTP fetch or test stub."""
+        if self._fetcher is not None:
+            return self._fetcher(
+                url,
+                self._settings.pph_http_timeout_seconds,
+                self._settings.pph_max_attempts,
+                method=method,
+                data=data,
+                headers=headers,
+            )
+        return safe_http_request(
             url,
-            headers={
-                "Accept": "text/html",
-                "User-Agent": "FreelanceOutreachMVC/0.1 (personal project research)",
-            },
+            timeout_seconds=self._settings.pph_http_timeout_seconds,
+            max_attempts=self._settings.pph_max_attempts,
+            user_agent=self._settings.external_user_agent,
+            method=method,
+            data=data,
+            headers=headers,
+            cooldown=self._cooldowns,
         )
-        for attempt in range(max_attempts):
-            try:
-                with urlopen(request, timeout=timeout_seconds) as response:
-                    return response.read().decode("utf-8", errors="replace")
-            except HTTPError as error:
-                retryable = error.code == 429 or 500 <= error.code < 600
-                if not retryable or attempt == max_attempts - 1:
-                    raise
-            except (URLError, http.client.HTTPException, TimeoutError, OSError):
-                if attempt == max_attempts - 1:
-                    raise
-            delay = (2**attempt) + random.uniform(0.1, 0.5)
-            time.sleep(delay)
-        raise RuntimeError(f"Source {url} could not be reached after retries.")
 
     @staticmethod
     def parse_pph_projects(page_html: str) -> list[dict[str, Any]]:
         marker_pos = page_html.find(STATE_MARKER)
         if marker_pos < 0:
             raise ValueError("PeoplePerHour page no longer contains embedded project state.")
-        state, _ = JSONDecoder().raw_decode(page_html[marker_pos + len(STATE_MARKER) :])
-        projects = state.get("entities", {}).get("projects")
+        state, _ = JSONDecoder().raw_decode(page_html[marker_pos + len(STATE_MARKER) :].lstrip())
+        entities = state.get("entities") if isinstance(state, dict) else None
+        projects = entities.get("projects") if isinstance(entities, dict) else None
         if not isinstance(projects, dict):
             raise ValueError("Unexpected PeoplePerHour payload format.")
         return [
@@ -294,6 +332,11 @@ class PphService:
             desc = re.sub(r"\s+", " ", re.sub(r"<[^>]*>", " ", proj.get("proj_desc") or "")).strip()
             budget = proj.get("budget")
             currency = proj.get("currency")
+            budget_text = (
+                f"{currency.strip()} {budget}"
+                if budget is not None and isinstance(currency, str) and currency.strip()
+                else (str(budget) if budget is not None else "")
+            )
             try:
                 dto = ProjectListingDTO(
                     source="PeoplePerHour",
@@ -301,7 +344,7 @@ class PphService:
                     city=client.get("city") or "",
                     title=proj.get("title") or "",
                     project_type=proj.get("project_type") or "",
-                    budget=f"{currency} {budget}" if budget is not None else "",
+                    budget=budget_text,
                     posted_at=proj.get("posted_dt") or "",
                     proposal_count=proj.get("proposalCount"),
                     project_url=url,
@@ -309,7 +352,6 @@ class PphService:
                     status="open",
                 )
             except ValidationError:
-                # Skip individual malformed PPH records without aborting the scan
                 continue
             ok, _ = check_listing_eligibility(dto, countries, cutoff)
             if ok:
@@ -332,8 +374,13 @@ class PphService:
             text = " ".join(card["text"])
             if not card["title"] or not card["links"]:
                 continue
-            url = urljoin(self._settings.twine_source_url, card["links"][0])
-            if not is_safe_http_url(url):
+            url = ""
+            for raw_href in card["links"]:
+                candidate = urljoin(self._settings.twine_source_url, raw_href)
+                if is_safe_http_url(candidate):
+                    url = candidate
+                    break
+            if not url:
                 continue
             country = country_in_listing(f"{text} {url}")
             posted_at = relative_posted_at(text)
@@ -365,12 +412,185 @@ class PphService:
         return listings
 
     @staticmethod
+    def parse_wwr_rss_listings(
+        rss_xml: str,
+        countries: set[str],
+        cutoff: datetime,
+    ) -> list[ProjectListingDTO]:
+        """Parse We Work Remotely public RSS items and keep non-full-time contract/freelance posts."""
+        root = ET.fromstring(rss_xml)
+        listings: list[ProjectListingDTO] = []
+        for item in root.findall("./channel/item"):
+            title = (item.findtext("title") or "").strip()
+            link = (item.findtext("link") or "").strip()
+            pub_date = (item.findtext("pubDate") or "").strip()
+            region = (item.findtext("region") or "").strip()
+            job_type = (item.findtext("type") or "").strip()
+            raw_desc = (item.findtext("description") or "").strip()
+            clean_desc = re.sub(r"\s+", " ", re.sub(r"<[^>]*>", " ", raw_desc)).strip()
+            if not title or not is_safe_http_url(link):
+                continue
+
+            combined = f"{title} {region} {job_type} {clean_desc}"
+            if FULL_TIME_TERMS.search(combined):
+                continue
+            if not re.search(r"\b(?:contract|freelance|consultant|project|part-time)\b", combined, re.IGNORECASE):
+                continue
+
+            country = country_in_listing(f"{region} {title} {clean_desc}") or "United States"
+            try:
+                dto = ProjectListingDTO(
+                    source="We Work Remotely",
+                    country=country,
+                    city=region,
+                    title=title,
+                    project_type="contract",
+                    budget="",
+                    posted_at=pub_date,
+                    proposal_count="",
+                    project_url=link,
+                    description=clean_desc[:4000],
+                    status="open",
+                )
+            except ValidationError:
+                continue
+            ok, _ = check_listing_eligibility(dto, countries, cutoff)
+            if ok:
+                listings.append(dto)
+        return listings
+
+    @staticmethod
+    def parse_yc_oss_companies(raw_json: str, limit: int = 10) -> list[dict[str, Any]]:
+        """Parse public Y Combinator company directory JSON into vetted B2B founder lead docs."""
+        payload = json.loads(raw_json)
+        if not isinstance(payload, list):
+            return []
+        now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        leads: list[dict[str, Any]] = []
+        for idx, row in enumerate(payload, 1):
+            if not isinstance(row, dict) or row.get("status") not in (None, "Active"):
+                continue
+            name = str(row.get("name") or "").strip()
+            website = str(row.get("website") or row.get("url") or "").strip()
+            if not name or not is_safe_http_url(website):
+                continue
+            tags = " ".join(str(t) for t in (row.get("tags") or []))
+            one_liner = str(row.get("one_liner") or "").strip()
+            slug = re.sub(r"[^a-z0-9_-]+", "_", (row.get("slug") or name).lower()).strip("_") or str(idx)
+            leads.append({
+                "lead_key": f"source_catalog_yc:{slug}",
+                "batch": "source_catalog_yc",
+                "segment": "Foreign / Startup Discovery",
+                "rank": idx,
+                "name": name,
+                "location": str(row.get("all_locations") or "United States / Remote"),
+                "category": str(row.get("industry") or tags or "YC Startup"),
+                "channel": "Website / Founder Outreach",
+                "email": "",
+                "email_status": "Website Contact / LinkedIn Founder",
+                "phone_or_social": str(row.get("batch") or ""),
+                "website_or_link": website,
+                "problems": [one_liner] if one_liner else [],
+                "message_ready": "N",
+                "email_subject": "",
+                "email_body": "",
+                "offer_anchor": "$35/hr or $350–700 trial",
+                "status": "Not Sent",
+                "next_step": "Review founder LinkedIn / contact page and draft custom pitch",
+                "raw_source": "Y Combinator companies (yc-oss/api)",
+                "imported_at": now_iso,
+            })
+            if len(leads) >= limit:
+                break
+        return leads
+
+    @staticmethod
+    def _parse_reddit_forhire(raw_json: str, countries: set[str], cutoff: datetime) -> list[ProjectListingDTO]:
+        payload = json.loads(raw_json)
+        children = ((payload.get("data") or {}).get("children") or []) if isinstance(payload, dict) else []
+        listings: list[ProjectListingDTO] = []
+        for child in children:
+            post = child.get("data") or {}
+            title = str(post.get("title") or "").strip()
+            if not re.search(r"\[hiring\]", title, re.IGNORECASE):
+                continue
+            permalink = str(post.get("permalink") or "")
+            url = f"https://www.reddit.com{permalink}" if permalink.startswith("/") else str(post.get("url") or "")
+            if not is_safe_http_url(url):
+                continue
+            selftext = str(post.get("selftext") or "")
+            created_utc = post.get("created_utc")
+            posted_at = (
+                datetime.fromtimestamp(float(created_utc), tz=timezone.utc).isoformat(timespec="seconds")
+                if isinstance(created_utc, (int, float))
+                else datetime.now(timezone.utc).isoformat(timespec="seconds")
+            )
+            country = country_in_listing(f"{title} {selftext}") or "United States"
+            try:
+                dto = ProjectListingDTO(
+                    source="Reddit r/forhire",
+                    country=country,
+                    title=title,
+                    project_type="contract",
+                    posted_at=posted_at,
+                    project_url=url,
+                    description=selftext[:4000],
+                )
+            except ValidationError:
+                continue
+            ok, _ = check_listing_eligibility(dto, countries, cutoff)
+            if ok:
+                listings.append(dto)
+        return listings
+
+    @staticmethod
+    def _parse_producthunt_posts(raw_json: str, limit: int = 10) -> list[dict[str, Any]]:
+        payload = json.loads(raw_json)
+        edges = (((payload.get("data") or {}).get("posts") or {}).get("edges") or []) if isinstance(payload, dict) else []
+        now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        leads: list[dict[str, Any]] = []
+        for idx, edge in enumerate(edges, 1):
+            node = edge.get("node") or {}
+            name = str(node.get("name") or "").strip()
+            link = str(node.get("website") or node.get("url") or "").strip()
+            if not name or not is_safe_http_url(link):
+                continue
+            slug = re.sub(r"[^a-z0-9_-]+", "_", (node.get("slug") or name).lower()).strip("_") or str(idx)
+            tagline = str(node.get("tagline") or "").strip()
+            leads.append({
+                "lead_key": f"source_catalog_ph:{slug}",
+                "batch": "source_catalog_ph",
+                "segment": "Foreign / Startup Discovery",
+                "rank": idx,
+                "name": name,
+                "location": "Remote / Global",
+                "category": "Product Hunt Launch",
+                "channel": "Website / Founder Outreach",
+                "email": "",
+                "email_status": "Website Contact / Founder X",
+                "website_or_link": link,
+                "problems": [tagline] if tagline else [],
+                "message_ready": "N",
+                "email_subject": "",
+                "email_body": "",
+                "offer_anchor": "$35/hr or $350–700 trial",
+                "status": "Not Sent",
+                "next_step": "Review launch product site and reach out to maker",
+                "raw_source": "Product Hunt GraphQL",
+                "imported_at": now_iso,
+            })
+            if len(leads) >= limit:
+                break
+        return leads
+
+    @staticmethod
     def _parse_budget_usd(budget_text: str) -> float:
-        text = (budget_text or "").replace(",", "").strip()
+        text = (budget_text or "").replace(",", "").strip().upper()
         m = re.match(r"([A-Z]{3}|[$£€])\s*([0-9]+(?:\.[0-9]+)?)", text)
         if not m:
             return 0.0
-        return float(m.group(2)) * FX_TO_USD.get(m.group(1), 1.0)
+        rate = FX_TO_USD.get(m.group(1))
+        return 0.0 if rate is None else float(m.group(2)) * rate
 
     @staticmethod
     def _extract_stack(text: str) -> list[str]:
@@ -480,74 +700,195 @@ class PphService:
             sum(1 for p in proposals if p["tier"] == "skip"),
         )
 
-    def scan_and_store(
+    def _scan_single_catalog_entry(
         self,
-        request: JobScanRequestDTO | None = None,
+        item: SourceCatalogItemDTO,
+        countries: set[str],
+        cutoff: datetime,
+    ) -> tuple[SourceCatalogStatusDTO, list[ProjectListingDTO], list[dict[str, Any]]]:
+        name = item.name
+        try:
+            if name == "PeoplePerHour":
+                html = self._fetch(item.url)
+                found = self.extract_pph_listings(html, countries, cutoff)
+                return SourceCatalogStatusDTO(source=name, url=item.url, mode=item.mode, status="ok", eligible_count=len(found), note=item.note), found, []
+            if name == "Twine":
+                html = self._fetch(item.url)
+                found = self.parse_twine_listings(html, countries, cutoff)
+                return SourceCatalogStatusDTO(source=name, url=item.url, mode=item.mode, status="ok", eligible_count=len(found), note=item.note), found, []
+            if name == "We Work Remotely":
+                found: list[ProjectListingDTO] = []
+                rss_urls = [u for u in dict.fromkeys((self._settings.wwr_source_url, self._settings.wwr_fullstack_rss_url)) if u]
+                for idx_u, rss_url in enumerate(rss_urls):
+                    try:
+                        xml_text = self._fetch(rss_url)
+                        found.extend(self.parse_wwr_rss_listings(xml_text, countries, cutoff))
+                    except (HTTPError, URLError, http.client.HTTPException, TimeoutError, OSError, ET.ParseError):
+                        if not found and idx_u == len(rss_urls) - 1:
+                            raise
+                deduped_wwr = list({x.project_url: x for x in found}.values())
+                return SourceCatalogStatusDTO(source=name, url=item.url, mode=item.mode, status="ok", eligible_count=len(deduped_wwr), note=item.note), deduped_wwr, []
+            if name == "Y Combinator companies":
+                raw_json = self._fetch(self._settings.yc_oss_source_url)
+                yc_leads = self.parse_yc_oss_companies(raw_json, limit=10)
+                return SourceCatalogStatusDTO(source=name, url=item.url, mode=item.mode, status="ok", eligible_count=len(yc_leads), note=item.note), [], yc_leads
+            if name == "Reddit r/forhire":
+                if not self._settings.reddit_oauth_token:
+                    return SourceCatalogStatusDTO(source=name, url=item.url, mode=item.mode, status="auth_required", note=item.note), [], []
+                raw = self._fetch(
+                    "https://oauth.reddit.com/r/forhire/new.json?limit=20",
+                    headers={"Authorization": f"Bearer {self._settings.reddit_oauth_token}"},
+                )
+                found = self._parse_reddit_forhire(raw, countries, cutoff)
+                return SourceCatalogStatusDTO(source=name, url=item.url, mode=item.mode, status="ok", eligible_count=len(found), note=item.note), found, []
+            if name == "Freelancer.com":
+                if not self._settings.freelancer_oauth_token:
+                    return SourceCatalogStatusDTO(source=name, url=item.url, mode=item.mode, status="auth_required", note=item.note), [], []
+                raw = self._fetch(
+                    "https://www.freelancer.com/api/projects/0.1/projects/active/?limit=20&compact=true",
+                    headers={"freelancer-oauth-v1": self._settings.freelancer_oauth_token},
+                )
+                data = json.loads(raw)
+                projects = ((data.get("result") or {}).get("projects") or []) if isinstance(data, dict) else []
+                found = []
+                for p in projects:
+                    seo = str(p.get("seo_url") or "")
+                    link = f"https://www.freelancer.com/projects/{seo}" if seo else ""
+                    if not is_safe_http_url(link):
+                        continue
+                    c_name = str(((p.get("location") or {}).get("country") or {}).get("name") or "United States")
+                    ts_submit = p.get("time_submitted")
+                    posted_at = (
+                        datetime.fromtimestamp(float(ts_submit), tz=timezone.utc).isoformat(timespec="seconds")
+                        if isinstance(ts_submit, (int, float))
+                        else datetime.now(timezone.utc).isoformat(timespec="seconds")
+                    )
+                    try:
+                        dto = ProjectListingDTO(
+                            source="Freelancer.com",
+                            country=c_name,
+                            title=str(p.get("title") or "Freelancer Project"),
+                            project_type="hourly" if p.get("type") == "hourly" else "fixed_price",
+                            posted_at=posted_at,
+                            project_url=link,
+                            description=str(p.get("preview_description") or ""),
+                        )
+                    except ValidationError:
+                        continue
+                    ok, _ = check_listing_eligibility(dto, countries, cutoff)
+                    if ok:
+                        found.append(dto)
+                return SourceCatalogStatusDTO(source=name, url=item.url, mode=item.mode, status="ok", eligible_count=len(found), note=item.note), found, []
+            if name == "Product Hunt":
+                if not self._settings.producthunt_token:
+                    return SourceCatalogStatusDTO(source=name, url=item.url, mode=item.mode, status="auth_required", note=item.note), [], []
+                query = '{"query":"{ posts(first: 10) { edges { node { name slug tagline url website } } } }"}'
+                raw = self._fetch(
+                    "https://api.producthunt.com/v2/api/graphql",
+                    method="POST",
+                    data=query.encode("utf-8"),
+                    headers={
+                        "Authorization": f"Bearer {self._settings.producthunt_token}",
+                        "Content-Type": "application/json",
+                    },
+                )
+                ph_leads = self._parse_producthunt_posts(raw, limit=10)
+                return SourceCatalogStatusDTO(source=name, url=item.url, mode=item.mode, status="ok", eligible_count=len(ph_leads), note=item.note), [], ph_leads
+
+            return SourceCatalogStatusDTO(source=name, url=item.url, mode=item.mode, status="manual_only", note=item.note), [], []
+        except HTTPError as exc:
+            status_val: Literal["blocked", "error"] = "blocked" if exc.code in {401, 403, 429} else "error"
+            return SourceCatalogStatusDTO(source=name, url=item.url, mode=item.mode, status=status_val, note=item.note, error=f"HTTP {exc.code}"), [], []
+        except (URLError, http.client.HTTPException, TimeoutError, OSError, ValueError, RuntimeError, ET.ParseError) as exc:
+            return SourceCatalogStatusDTO(source=name, url=item.url, mode=item.mode, status="error", note=item.note, error=str(exc)), [], []
+
+    def search_all_sources(
+        self,
         *,
-        country: str | None = None,
+        country: Literal["uk", "us", "both"] = "both",
         days: int | None = None,
         signature: str | None = None,
-        source: str | None = None,
-    ) -> JobScanResponseDTO:
-        """Scan PeoplePerHour and/or Twine, isolate source failures, and persist directly to MongoDB."""
-        req = request or JobScanRequestDTO(
-            source=source or "all",
-            country=country or "both",
-            days=days or self._settings.pph_default_days,
-            signature=signature,
-        )
-        selected = set(COUNTRIES.values()) if req.country == "both" else {COUNTRIES[req.country]}
-        cutoff = datetime.now(timezone.utc) - timedelta(days=req.days)
-        sig = (req.signature or self._settings.default_signature).strip()
+        md_sync_fn: Callable[[], dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        """Fan out across all 16 SOURCE_CATALOG platforms + optional MD sync, persisting cleanly to MongoDB."""
+        effective_days = days or self._settings.pph_default_days
+        countries = self._target_countries(country)
+        cutoff = datetime.now(timezone.utc) - timedelta(days=effective_days)
+        sig = (signature or self._settings.default_signature).strip()
+        catalog = build_source_catalog(self._settings)
 
-        targets = [
-            ("peopleperhour", "PeoplePerHour", self._settings.pph_source_url),
-            ("twine", "Twine", self._settings.twine_source_url),
-        ]
-        if req.source != "all":
-            targets = [t for t in targets if t[0] == req.source]
+        collected_jobs: list[ProjectListingDTO] = []
+        collected_leads: list[dict[str, Any]] = []
+        ordered_statuses: dict[str, SourceCatalogStatusDTO] = {}
 
-        collected: list[ProjectListingDTO] = []
-        source_statuses: list[SourceStatusDTO] = []
-        successful_sources = 0
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            futures = {
+                pool.submit(
+                    contextvars.copy_context().run,
+                    self._scan_single_catalog_entry,
+                    item,
+                    countries,
+                    cutoff,
+                ): item.name
+                for item in catalog
+            }
+            for fut in as_completed(futures):
+                sname = futures[fut]
+                st, jobs, leads = fut.result()
+                ordered_statuses[sname] = st
+                collected_jobs.extend(jobs)
+                collected_leads.extend(leads)
 
-        for sid, sname, url in targets:
+        statuses = [ordered_statuses[item.name] for item in catalog]
+        deduped_jobs = list({item.project_url: item for item in collected_jobs if item.project_url}.values())
+
+        high = medium = skipped = 0
+        if deduped_jobs:
+            high, medium, skipped = self._persist_listings(deduped_jobs, sig)
+
+        yc_ph_upserted = 0
+        if collected_leads and self._lead_repo is not None:
+            yc_ph_upserted = self._lead_repo.upsert_many(collected_leads)
+
+        md_imported = 0
+        md_files: dict[str, int] = {}
+        if md_sync_fn is not None:
             try:
-                html = self._fetcher(
-                    url,
-                    self._settings.pph_http_timeout_seconds,
-                    self._settings.pph_max_attempts,
-                )
-                found = (
-                    self.extract_pph_listings(html, selected, cutoff)
-                    if sid == "peopleperhour"
-                    else self.parse_twine_listings(html, selected, cutoff)
-                )
-                successful_sources += 1
-                collected.extend(found)
-                source_statuses.append(SourceStatusDTO(source=sname, status="ok", eligible_count=len(found)))
-            except (HTTPError, URLError, http.client.HTTPException, TimeoutError, OSError, ValueError, RuntimeError) as exc:
-                source_statuses.append(SourceStatusDTO(source=sname, status="error", error=str(exc)))
+                md_res = md_sync_fn()
+                md_imported = int(md_res.get("total_upserted_or_matched") or 0)
+                md_files = dict(md_res.get("files_loaded") or {})
+            except (OSError, ValueError) as exc:
+                log_event(logger, "search_all_md_sync_error", level=logging.WARNING, error=type(exc).__name__)
 
-        if successful_sources == 0:
-            raise RuntimeError("No sources could be scanned successfully.")
-
-        deduped = list({item.project_url: item for item in collected if item.project_url}.values())
-        high, medium, skipped = self._persist_listings(deduped, sig)
-
-        return JobScanResponseDTO(
-            scanned_eligible=len(deduped),
-            uk_count=sum(1 for item in deduped if item.country == COUNTRIES["uk"]),
-            us_count=sum(1 for item in deduped if item.country == COUNTRIES["us"]),
-            proposals_high=high,
-            proposals_medium=medium,
-            proposals_skipped=skipped,
-            sources=source_statuses,
+        log_event(
+            logger,
+            "search_all_completed",
+            catalog_total=len(catalog),
+            jobs_saved=len(deduped_jobs),
+            founder_leads_saved=yc_ph_upserted,
+            md_leads_imported=md_imported,
         )
+
+        return {
+            "country": country,
+            "days": effective_days,
+            "catalog_total": len(catalog),
+            "scanned_eligible": len(deduped_jobs),
+            "uk_count": sum(1 for item in deduped_jobs if item.country == "United Kingdom"),
+            "us_count": sum(1 for item in deduped_jobs if item.country == "United States"),
+            "proposals_high": high,
+            "proposals_medium": medium,
+            "proposals_skipped": skipped,
+            "manual_leads_imported": md_imported + yc_ph_upserted,
+            "manual_files_loaded": md_files,
+            "sources": [s.model_dump() for s in statuses],
+            "proposals": self._repo.list_proposals(limit=100),
+            "recent_leads": self._lead_repo.list_leads(limit=300) if self._lead_repo is not None else [],
+        }
 
     def import_manual_projects(self, request: ManualProjectsImportRequestDTO) -> ManualProjectsImportResponseDTO:
         """Validate, normalize, filter, and persist manually collected listings directly to MongoDB (no CSV)."""
-        selected = set(COUNTRIES.values()) if request.country == "both" else {COUNTRIES[request.country]}
+        countries = self._target_countries(request.country)
         cutoff = datetime.now(timezone.utc) - timedelta(days=request.days)
         sig = (request.signature or self._settings.default_signature).strip()
 
@@ -555,7 +896,7 @@ class PphService:
         rejected: list[dict[str, str]] = []
         for item in request.items:
             dto = item.to_listing_dto(request.default_source)
-            ok, reason = check_listing_eligibility(dto, selected, cutoff)
+            ok, reason = check_listing_eligibility(dto, countries, cutoff)
             if ok:
                 eligible.append(dto)
             else:

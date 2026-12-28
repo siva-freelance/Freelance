@@ -33,21 +33,38 @@ class LeadRepository:
     def get_by_key(self, lead_key: str) -> dict[str, Any] | None:
         return self._col.find_one({"lead_key": lead_key}, {"_id": 0})
 
-    def find_ready_to_send(self, batch: str) -> list[dict[str, Any]]:
-        query = {
-            "batch": batch,
+    def get_statuses_by_keys(self, lead_keys: list[str]) -> dict[str, str]:
+        """Batch-fetch current workflow statuses for multiple lead_keys in one query."""
+        cleaned = [k for k in dict.fromkeys(lead_keys) if k]
+        if not cleaned:
+            return {}
+        cursor = self._col.find({"lead_key": {"$in": cleaned}}, {"_id": 0, "lead_key": 1, "status": 1})
+        return {
+            row["lead_key"]: str(row.get("status") or "Not Sent")
+            for row in cursor
+            if row.get("lead_key")
+        }
+
+    def find_ready_to_send(self, batch: str | None = None) -> list[dict[str, Any]]:
+        """Find Not Sent leads with non-empty email, subject, and body (optionally scoped to one batch)."""
+        query: dict[str, Any] = {
             "email": {"$type": "string", "$ne": ""},
             "email_body": {"$type": "string", "$ne": ""},
             "email_subject": {"$type": "string", "$ne": ""},
             "status": "Not Sent",
         }
-        return list(self._col.find(query, {"_id": 0}).sort("rank", 1))
+        if batch:
+            query["batch"] = batch
+        return list(self._col.find(query, {"_id": 0}).sort([("batch", 1), ("rank", 1)]))
 
-    def claim_for_send(self, lead_key: str) -> dict[str, Any] | None:
+    def claim_for_send(self, lead_key: str, pending_fields: dict[str, Any] | None = None) -> dict[str, Any] | None:
         """Atomically transition a lead from Not Sent -> Sending to prevent duplicate sends."""
+        updates: dict[str, Any] = {"status": "Sending"}
+        if pending_fields:
+            updates.update(pending_fields)
         return self._col.find_one_and_update(
             {"lead_key": lead_key, "status": "Not Sent"},
-            {"$set": {"status": "Sending"}},
+            {"$set": updates},
             projection={"_id": 0},
             return_document=ReturnDocument.AFTER,
         )
@@ -232,6 +249,107 @@ class PlaybookRepository:
 
     def get_by_key(self, playbook_key: str) -> dict[str, Any] | None:
         return self._col.find_one({"playbook_key": playbook_key}, {"_id": 0})
+
+    def upsert_one(self, doc: dict[str, Any]) -> dict[str, Any]:
+        self._col.update_one(
+            {"playbook_key": doc["playbook_key"]},
+            {"$set": doc},
+            upsert=True,
+        )
+        return self.get_by_key(doc["playbook_key"]) or doc
+
+    def count_total(self) -> int:
+        return self._col.count_documents({})
+
+
+class IdeaRepository:
+    """Persistence operations for the `ideas` collection (getIdea 5-step pipeline)."""
+
+    def __init__(self, db: Database) -> None:
+        self._col = db["ideas"]
+
+    def upsert_one(self, doc: dict[str, Any]) -> dict[str, Any]:
+        mutable = dict(doc)
+        initial_status = mutable.pop("status", "exploring")
+        initial_created = mutable.pop("created_at", "")
+        initial_angle = mutable.pop("chosen_angle", "")
+        notes = mutable.pop("validation_notes", "")
+        on_insert: dict[str, Any] = {
+            "status": initial_status,
+            "created_at": initial_created,
+            "chosen_angle": initial_angle,
+        }
+        if notes:
+            mutable["validation_notes"] = notes
+        else:
+            on_insert["validation_notes"] = ""
+        self._col.update_one(
+            {"idea_key": doc["idea_key"]},
+            {"$set": mutable, "$setOnInsert": on_insert},
+            upsert=True,
+        )
+        return self.get_by_key(doc["idea_key"]) or doc
+
+    def list_all(self, status: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        query = {"status": status} if status else {}
+        return list(self._col.find(query, {"_id": 0}).sort("updated_at", -1).limit(limit))
+
+    def get_by_key(self, idea_key: str) -> dict[str, Any] | None:
+        return self._col.find_one({"idea_key": idea_key}, {"_id": 0})
+
+    def update_fields(self, idea_key: str, fields: dict[str, Any]) -> dict[str, Any] | None:
+        res = self._col.update_one({"idea_key": idea_key}, {"$set": fields})
+        if res.matched_count == 0:
+            return None
+        return self.get_by_key(idea_key)
+
+    def count_total(self) -> int:
+        return self._col.count_documents({})
+
+
+class LocalLeadGenRepository:
+    """Persistence operations for `local_leadgen_sites` (6-step US rank-and-rent tracker)."""
+
+    _PRESERVED_ON_INSERT = (
+        "status",
+        "created_at",
+        "domain_purchased",
+        "google_search_console_submitted",
+        "free_trial_calls_given",
+        "partner_company_name",
+        "partner_company_email",
+        "notes",
+    )
+
+    def __init__(self, db: Database) -> None:
+        self._col = db["local_leadgen_sites"]
+
+    def upsert_one(self, doc: dict[str, Any]) -> dict[str, Any]:
+        """Upsert rank-and-rent blueprint while preserving PATCHed operational progress fields."""
+        mutable = dict(doc)
+        on_insert: dict[str, Any] = {}
+        for field_name in self._PRESERVED_ON_INSERT:
+            if field_name in mutable:
+                on_insert[field_name] = mutable.pop(field_name)
+        self._col.update_one(
+            {"site_key": doc["site_key"]},
+            {"$set": mutable, "$setOnInsert": on_insert},
+            upsert=True,
+        )
+        return self.get_by_key(doc["site_key"]) or doc
+
+    def list_all(self, status: str | None = None, limit: int = 50) -> list[dict[str, Any]]:
+        query = {"status": status} if status else {}
+        return list(self._col.find(query, {"_id": 0}).sort("updated_at", -1).limit(limit))
+
+    def get_by_key(self, site_key: str) -> dict[str, Any] | None:
+        return self._col.find_one({"site_key": site_key}, {"_id": 0})
+
+    def update_fields(self, site_key: str, fields: dict[str, Any]) -> dict[str, Any] | None:
+        res = self._col.update_one({"site_key": site_key}, {"$set": fields})
+        if res.matched_count == 0:
+            return None
+        return self.get_by_key(site_key)
 
     def count_total(self) -> int:
         return self._col.count_documents({})

@@ -25,6 +25,7 @@ dev = [
 
 [tool.setuptools.packages.find]
 include = ["app*"]
+exclude = ["app/.venv*"]
 
 [tool.pytest.ini_options]
 testpaths = ["test"]
@@ -37,6 +38,20 @@ mongo_server_selection_timeout_ms = 10000
 mongo_socket_timeout_ms = 15000
 pph_source_url = "https://www.peopleperhour.com/freelance-jobs/technology-programming"
 twine_source_url = "https://www.twine.net/jobs"
+wwr_source_url = "https://weworkremotely.com/categories/remote-programming-jobs.rss"
+wwr_fullstack_rss_url = "https://weworkremotely.com/categories/remote-full-stack-programming-jobs.rss"
+yc_oss_source_url = "https://yc-oss.github.io/api/companies/all.json"
+overpass_api_url = "https://overpass-api.de/api/interpreter"
+photon_api_url = "https://photon.komoot.io/api"
+geoapify_places_url = "https://api.geoapify.com/v2/places"
+trustmrr_base_url = "https://trustmrr.com/api/v1/startups"
+trustmrr_discovery_url = "https://trustmrr.com/api/ai/discovery"
+external_user_agent = "FreelanceOutreachMVC/0.1 (personal research tool)"
+search_cities = ["Chennai", "Bengaluru"]
+search_business_types = ["clinics", "cafes"]
+search_service = "Websites, AI automation, Software Development"
+search_offer = "landing page in 5 days, ₹8,000–15,000"
+search_limit_per_city = 10
 pph_http_timeout_seconds = 20
 pph_max_attempts = 3
 pph_default_days = 30

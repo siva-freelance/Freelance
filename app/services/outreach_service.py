@@ -6,15 +6,21 @@ from email.message import EmailMessage
 from email.parser import BytesParser
 from email.utils import make_msgid, parsedate_to_datetime
 import imaplib
+import logging
 import re
 import smtplib
 import ssl
 import time
 from typing import Any, Callable
 
+from pymongo.errors import PyMongoError
+
 from app.config.settings import Settings
-from app.models.dtos import LeadCreateDTO
+from app.models.dtos import LeadCreateDTO, LeadStatusUpdateDTO
 from app.models.repositories import LeadRepository, SentMailRepository
+from app.services.correlation import log_event
+
+logger = logging.getLogger("freelance_mvc")
 
 
 def validate_recipient(email_addr: str, email_status: str = "") -> tuple[bool, str]:
@@ -44,10 +50,27 @@ def _slugify_key(value: str) -> str:
     return slug or "lead"
 
 
+def _build_email_message(sender: str, recipient: str, subject: str, body: str, message_id: str) -> EmailMessage:
+    if "\r" in subject or "\n" in subject:
+        raise ValueError("Email subject cannot contain CR or LF characters.")
+    if "\r" in recipient or "\n" in recipient:
+        raise ValueError("Recipient email cannot contain CR or LF characters.")
+    msg = EmailMessage()
+    msg["From"] = sender
+    msg["To"] = recipient
+    msg["Subject"] = subject
+    msg["Message-ID"] = message_id
+    msg.set_content(body)
+    return msg
+
+
 class OutreachService:
     """Handles lead management, atomic SMTP outreach dispatch, IMAP reply sync, and follow-ups."""
 
     IMAP_FETCH_CHUNK_SIZE = 100
+    BOUNCE_SENDERS = ("mailer-daemon", "postmaster@")
+    BOUNCE_SUBJECTS = ("delivery status notification", "undelivered mail")
+    CLOSED_FOLLOWUP_STATUSES = {"Won", "Skipped", "Call Booked", "Replied"}
 
     def __init__(
         self,
@@ -92,6 +115,75 @@ class OutreachService:
             timeout=self._settings.network_timeout_seconds,
         )
 
+    def _persist_post_smtp_state(
+        self,
+        lead_key: str,
+        batch: str,
+        business: str,
+        recipient: str,
+        subject: str,
+        message_id: str,
+        source: str,
+    ) -> None:
+        """Persist sent_mail and lead Sent state with bounded retry after SMTP dispatch."""
+        now_dt = datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat()
+        day3 = (now_dt + timedelta(days=3)).strftime("%Y-%m-%d")
+        day7 = (now_dt + timedelta(days=7)).strftime("%Y-%m-%d")
+        last_exc: Exception | None = None
+
+        for attempt in range(2):
+            try:
+                self._sent.record_sent({
+                    "message_id": message_id,
+                    "lead_key": lead_key,
+                    "batch": batch,
+                    "business": business,
+                    "recipient": recipient,
+                    "subject": subject,
+                    "sent_at": now_iso,
+                    "replied_at": None,
+                    "source": source,
+                })
+                self._leads.update_fields(
+                    lead_key,
+                    {
+                        "status": "Sent",
+                        "message_id": message_id,
+                        "send_date": now_iso[:10],
+                        "sent_at": now_iso,
+                        "day3_followup": day3,
+                        "day7_followup": day7,
+                        "pending_message_id": "",
+                    },
+                )
+                return
+            except PyMongoError as exc:
+                last_exc = exc
+                log_event(
+                    logger,
+                    "outreach_post_smtp_db_retry",
+                    level=logging.WARNING,
+                    lead_key=lead_key,
+                    message_id=message_id,
+                    attempt=attempt + 1,
+                    error=type(exc).__name__,
+                )
+                if attempt == 0:
+                    self._sleep(0.25)
+
+        log_event(
+            logger,
+            "outreach_post_smtp_db_failed",
+            level=logging.ERROR,
+            lead_key=lead_key,
+            message_id=message_id,
+            recipient=recipient,
+            error=type(last_exc).__name__ if last_exc else "PyMongoError",
+        )
+        assert last_exc is not None
+        raise last_exc
+
     def upsert_lead(self, payload: LeadCreateDTO) -> dict[str, Any]:
         """Build domain defaults and upsert lead without overwriting existing workflow status."""
         if payload.lead_key:
@@ -124,35 +216,59 @@ class OutreachService:
         }
         return self._leads.upsert_one(doc)
 
-    def send_batch(
-        self,
-        batch: str,
-        limit: int = 10,
-        signature: str | None = None,
-        dry_run: bool = True,
-    ) -> dict[str, Any]:
-        """Preview or atomically send Not Sent leads from MongoDB for a given batch."""
-        sig = (signature or self._settings.default_signature).strip()
-        docs = self._leads.find_ready_to_send(batch)
+    def update_lead_status(self, lead_key: str, payload: LeadStatusUpdateDTO) -> dict[str, Any]:
+        """Update a lead's workflow status cleanly via service boundary."""
+        if payload.status == "Sending":
+            raise ValueError("'Sending' is an internal lock state and cannot be set manually.")
+        fields: dict[str, str] = {"status": payload.status}
+        if payload.reply_notes is not None:
+            fields["reply_notes"] = payload.reply_notes
+        if payload.next_step is not None:
+            fields["next_step"] = payload.next_step
+        updated = self._leads.update_fields(lead_key, fields)
+        if updated is None:
+            raise LookupError(f"Lead '{lead_key}' not found.")
+        return updated
 
+    def _dispatch_lead_docs(
+        self,
+        *,
+        docs: list[dict[str, Any]],
+        label: str,
+        limit: int,
+        signature: str | None,
+        dry_run: bool,
+        source_tag: str,
+    ) -> dict[str, Any]:
+        """Validate, preview, or atomically send eligible lead docs via Gmail SMTP."""
+        sig = (signature or self._settings.default_signature).strip()
         eligible: list[dict[str, Any]] = []
         items: list[dict[str, Any]] = []
         skipped_count = 0
 
         for doc in docs:
+            if len(eligible) >= limit:
+                break
             email_val = doc.get("email") or ""
             body_val = doc.get("email_body") or ""
             subj_val = doc.get("email_subject") or ""
-            if not isinstance(body_val, str) or not body_val.strip() or not isinstance(subj_val, str) or not subj_val.strip():
+            if (
+                not isinstance(body_val, str)
+                or not body_val.strip()
+                or not isinstance(subj_val, str)
+                or not subj_val.strip()
+                or "\r" in subj_val
+                or "\n" in subj_val
+            ):
                 skipped_count += 1
                 items.append({
                     "lead_key": doc["lead_key"],
                     "business": doc.get("name", ""),
                     "email": str(email_val),
-                    "subject": str(subj_val),
+                    "subject": str(subj_val).replace("\r", " ").replace("\n", " "),
                     "word_count": 0,
                     "action": "skipped",
-                    "reason": "missing email subject or body",
+                    "reason": "missing or invalid email subject or body",
                     "message_id": "",
                 })
                 continue
@@ -171,8 +287,7 @@ class OutreachService:
                     "message_id": "",
                 })
                 continue
-            if len(eligible) < limit:
-                eligible.append(doc)
+            eligible.append(doc)
 
         if not eligible or dry_run:
             for doc in eligible:
@@ -188,7 +303,7 @@ class OutreachService:
                     "message_id": "",
                 })
             return {
-                "batch": batch,
+                "batch": label,
                 "dry_run": dry_run,
                 "sent_count": 0,
                 "skipped_count": skipped_count,
@@ -202,14 +317,26 @@ class OutreachService:
             smtp.login(address, app_password)
             for idx, doc in enumerate(eligible):
                 lead_key = doc["lead_key"]
-                claimed = self._leads.claim_for_send(lead_key)
+                recipient = (doc.get("email") or "").strip()
+                subject = (doc.get("email_subject") or "").strip()
+                body = (doc.get("email_body") or "").replace("[Your Name]", sig).strip()
+                message_id = make_msgid()
+                msg = _build_email_message(address, recipient, subject, body, message_id)
+
+                claimed = self._leads.claim_for_send(
+                    lead_key,
+                    pending_fields={
+                        "pending_message_id": message_id,
+                        "claimed_at": datetime.now(timezone.utc).isoformat(),
+                    },
+                )
                 if claimed is None:
                     skipped_count += 1
                     items.append({
                         "lead_key": lead_key,
                         "business": doc.get("name", ""),
-                        "email": (doc.get("email") or "").strip(),
-                        "subject": (doc.get("email_subject") or "").strip(),
+                        "email": recipient,
+                        "subject": subject,
                         "word_count": 0,
                         "action": "skipped",
                         "reason": "already claimed or sent concurrently",
@@ -217,51 +344,22 @@ class OutreachService:
                     })
                     continue
 
-                recipient = (claimed.get("email") or "").strip()
-                subject = (claimed.get("email_subject") or "").strip()
-                body = (claimed.get("email_body") or "").replace("[Your Name]", sig).strip()
-                message_id = make_msgid()
-
-                msg = EmailMessage()
-                msg["From"] = address
-                msg["To"] = recipient
-                msg["Subject"] = subject
-                msg["Message-ID"] = message_id
-                msg.set_content(body)
-
                 try:
                     smtp.send_message(msg)
                 except Exception:
-                    # Release claim cleanly if SMTP delivery fails before completing
-                    self._leads.update_fields(lead_key, {"status": "Not Sent"})
+                    self._leads.update_fields(lead_key, {"status": "Not Sent", "pending_message_id": ""})
                     raise
 
-                now_dt = datetime.now(timezone.utc)
-                now_iso = now_dt.isoformat()
-                day3 = (now_dt + timedelta(days=3)).strftime("%Y-%m-%d")
-                day7 = (now_dt + timedelta(days=7)).strftime("%Y-%m-%d")
-
-                self._sent.record_sent({
-                    "message_id": message_id,
-                    "lead_key": lead_key,
-                    "batch": claimed["batch"],
-                    "business": claimed.get("name", ""),
-                    "recipient": recipient,
-                    "subject": subject,
-                    "sent_at": now_iso,
-                    "replied_at": None,
-                    "source": "fastapi_mvc",
-                })
-                self._leads.update_fields(
-                    lead_key,
-                    {
-                        "status": "Sent",
-                        "message_id": message_id,
-                        "send_date": now_iso[:10],
-                        "sent_at": now_iso,
-                        "day3_followup": day3,
-                        "day7_followup": day7,
-                    },
+                lead_batch = claimed.get("batch", label)
+                log_event(logger, "outreach_smtp_sent", lead_key=lead_key, batch=lead_batch, message_id=message_id)
+                self._persist_post_smtp_state(
+                    lead_key=lead_key,
+                    batch=lead_batch,
+                    business=claimed.get("name", ""),
+                    recipient=recipient,
+                    subject=subject,
+                    message_id=message_id,
+                    source=source_tag,
                 )
                 sent_count += 1
                 items.append({
@@ -278,11 +376,141 @@ class OutreachService:
                     self._sleep(self._settings.smtp_send_delay_seconds)
 
         return {
-            "batch": batch,
+            "batch": label,
             "dry_run": False,
             "sent_count": sent_count,
             "skipped_count": skipped_count,
             "items": items,
+        }
+
+    def send_batch(
+        self,
+        batch: str,
+        limit: int = 10,
+        signature: str | None = None,
+        dry_run: bool = True,
+        approved: bool = False,
+    ) -> dict[str, Any]:
+        """Preview or atomically send Not Sent leads from MongoDB for a given batch."""
+        if not dry_run and not approved:
+            raise ValueError("Set approved=true after reviewing the dry-run preview before sending.")
+        docs = self._leads.find_ready_to_send(batch)
+        return self._dispatch_lead_docs(
+            docs=docs,
+            label=batch,
+            limit=limit,
+            signature=signature,
+            dry_run=dry_run,
+            source_tag="fastapi_mvc",
+        )
+
+    def send_search_leads(
+        self,
+        *,
+        lead_key: str | None = None,
+        batch: str | None = None,
+        limit: int = 10,
+        signature: str | None = None,
+        approved: bool = False,
+    ) -> dict[str, Any]:
+        """Preview (approved=false) or send stored templates to respective DB client(s) when approved=true."""
+        if lead_key:
+            lead = self._leads.get_by_key(lead_key)
+            if lead is None:
+                raise LookupError(f"Lead '{lead_key}' was not found.")
+            if lead.get("status") != "Not Sent":
+                raise ValueError("Only leads with status 'Not Sent' can be sent.")
+            if not approved:
+                return self._dispatch_lead_docs(
+                    docs=[lead],
+                    label=lead.get("batch", "search_send"),
+                    limit=1,
+                    signature=signature,
+                    dry_run=True,
+                    source_tag="search_send",
+                )
+            return self.send_approved_lead(lead_key=lead_key, signature=signature)
+
+        docs = self._leads.find_ready_to_send(batch)
+        return self._dispatch_lead_docs(
+            docs=docs,
+            label=batch or "all_ready_leads",
+            limit=limit,
+            signature=signature,
+            dry_run=not approved,
+            source_tag="search_send",
+        )
+
+    def send_approved_lead(
+        self,
+        lead_key: str,
+        signature: str | None = None,
+    ) -> dict[str, Any]:
+        """Atomically send one specifically approved lead email with pre-SMTP claim rollback."""
+        lead = self._leads.get_by_key(lead_key)
+        if lead is None:
+            raise LookupError(f"Lead '{lead_key}' was not found.")
+        if lead.get("status") != "Not Sent":
+            raise ValueError("Only leads with status 'Not Sent' can be sent.")
+
+        address, app_password = self._require_gmail_creds()
+        sig = (signature or self._settings.default_signature).strip()
+
+        recipient = str(lead.get("email") or "").strip()
+        subject = str(lead.get("email_subject") or "").strip()
+        body = str(lead.get("email_body") or "").replace("[Your Name]", sig).strip()
+        if not subject or not body:
+            raise ValueError("Lead must have a saved email subject and body before sending.")
+        ok, reason = validate_recipient(recipient, str(lead.get("email_status") or ""))
+        if not ok:
+            raise ValueError(f"Lead recipient is not eligible: {reason}.")
+
+        message_id = make_msgid()
+        msg = _build_email_message(address, recipient, subject, body, message_id)
+
+        claimed = self._leads.claim_for_send(
+            lead_key,
+            pending_fields={
+                "pending_message_id": message_id,
+                "claimed_at": datetime.now(timezone.utc).isoformat(),
+            },
+        )
+        if claimed is None:
+            raise ValueError("Lead is already claimed or was sent concurrently.")
+
+        try:
+            with self._open_smtp() as smtp:
+                smtp.login(address, app_password)
+                smtp.send_message(msg)
+        except Exception:
+            self._leads.update_fields(lead_key, {"status": "Not Sent", "pending_message_id": ""})
+            raise
+
+        log_event(logger, "outreach_smtp_sent", lead_key=lead_key, message_id=message_id, source="approved_single_lead")
+        self._persist_post_smtp_state(
+            lead_key=lead_key,
+            batch=claimed.get("batch", ""),
+            business=claimed.get("name", ""),
+            recipient=recipient,
+            subject=subject,
+            message_id=message_id,
+            source="approved_single_lead",
+        )
+        return {
+            "batch": claimed.get("batch", ""),
+            "dry_run": False,
+            "sent_count": 1,
+            "skipped_count": 0,
+            "items": [{
+                "lead_key": lead_key,
+                "business": claimed.get("name", ""),
+                "email": recipient,
+                "subject": subject,
+                "word_count": len(body.split()),
+                "action": "sent",
+                "reason": "",
+                "message_id": message_id,
+            }],
         }
 
     def check_replies(self) -> dict[str, Any]:
@@ -313,7 +541,9 @@ class OutreachService:
 
         with self._open_imap() as inbox:
             inbox.login(address, app_password)
-            inbox.select("INBOX", readonly=True)
+            sel_status, _sel_data = inbox.select("INBOX", readonly=True)
+            if sel_status != "OK":
+                raise imaplib.IMAP4.error("Could not select Gmail INBOX.")
             status, data = inbox.uid("search", None, "SINCE", since)
             if status != "OK":
                 raise imaplib.IMAP4.error("Could not search Gmail INBOX.")
@@ -348,8 +578,9 @@ class OutreachService:
                     if reply_date.tzinfo is None:
                         reply_date = reply_date.replace(tzinfo=timezone.utc)
 
-                    # Do NOT count bounce DSNs as human replies even when In-Reply-To matches
-                    if "mailer-daemon" in from_hdr.lower() or "delivery status notification" in subj_hdr.lower():
+                    low_from = from_hdr.lower()
+                    low_subj = subj_hdr.lower()
+                    if any(s in low_from for s in self.BOUNCE_SENDERS) or any(s in low_subj for s in self.BOUNCE_SUBJECTS):
                         bounces.append({
                             "date": reply_date.astimezone(timezone.utc).isoformat(),
                             "from": from_hdr,
@@ -395,6 +626,13 @@ class OutreachService:
                     },
                 )
 
+        log_event(
+            logger,
+            "outreach_check_replies",
+            checked=len(uids),
+            replies=len(found),
+            bounces=len(bounces),
+        )
         return {
             "checked_inbox_messages": len(uids),
             "pending_sent_count": len(pending),
@@ -405,11 +643,17 @@ class OutreachService:
         }
 
     def list_due_followups(self, after_days: int = 3) -> dict[str, Any]:
-        """List unreplied sent emails at least `after_days` old (parity with gmail_outreach.py)."""
+        """List unreplied sent emails >= after_days old using batched lead status lookup (no N+1)."""
         now_utc = datetime.now(timezone.utc)
         cutoff = now_utc - timedelta(days=after_days)
+        pending = self._sent.list_pending_replies()
+        statuses = self._leads.get_statuses_by_keys([row.get("lead_key", "") for row in pending])
+
         due = []
-        for row in self._sent.list_pending_replies():
+        for row in pending:
+            lead_key = row.get("lead_key", "")
+            if lead_key and statuses.get(lead_key) in self.CLOSED_FOLLOWUP_STATUSES:
+                continue
             try:
                 sent_at = _parse_utc_iso(row["sent_at"])
             except (KeyError, TypeError, ValueError):
@@ -417,7 +661,7 @@ class OutreachService:
             if sent_at <= cutoff:
                 due.append({
                     "message_id": row["message_id"],
-                    "lead_key": row.get("lead_key", ""),
+                    "lead_key": lead_key,
                     "business": row.get("business", ""),
                     "recipient": row.get("recipient", ""),
                     "subject": row.get("subject", ""),

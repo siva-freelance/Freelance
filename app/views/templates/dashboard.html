@@ -6,13 +6,15 @@
   <title>{{ app_name }}</title>
   <style>
     :root {
-      --bg: #0b1120;
-      --surface: #111827;
-      --surface-2: #1e293b;
-      --border: #2b384e;
+      --bg: #070d19;
+      --surface: #0f172a;
+      --surface-2: #17233a;
+      --surface-3: #1e2d4a;
+      --border: #263653;
       --text: #e2e8f0;
       --muted: #94a3b8;
       --accent: #38bdf8;
+      --accent-2: #818cf8;
       --ok: #22c55e;
       --warn: #f59e0b;
       --bad: #ef4444;
@@ -20,65 +22,96 @@
     * { box-sizing: border-box; }
     body {
       margin: 0;
-      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-      background: var(--bg);
+      font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: radial-gradient(circle at top right, #0e1d36 0%, var(--bg) 55%);
       color: var(--text);
       line-height: 1.5;
-      padding: 24px;
+      padding: 20px;
     }
-    .container { max-width: 1220px; margin: 0 auto; }
+    .container { max-width: 1340px; margin: 0 auto; }
     header {
       display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
-      gap: 12px; margin-bottom: 24px; border-bottom: 1px solid var(--border); padding-bottom: 16px;
+      gap: 14px; margin-bottom: 20px; border-bottom: 1px solid var(--border); padding-bottom: 16px;
     }
-    h1 { margin: 0; font-size: 1.5rem; }
-    .sub { color: var(--muted); font-size: 0.9rem; }
+    h1 { margin: 0; font-size: 1.45rem; letter-spacing: -0.02em; }
+    .sub { color: var(--muted); font-size: 0.86rem; }
     .banner-err {
       background: rgba(239,68,68,.15); border: 1px solid var(--bad); color: #fecaca;
-      padding: 12px 16px; border-radius: 8px; margin-bottom: 18px;
+      padding: 12px 16px; border-radius: 10px; margin-bottom: 16px;
     }
-    .grid {
-      display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
-      gap: 14px; margin-bottom: 24px;
+    .grid-kpi {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(185px, 1fr));
+      gap: 12px; margin-bottom: 18px;
+    }
+    .grid-charts {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(295px, 1fr));
+      gap: 14px; margin-bottom: 20px;
+    }
+    .grid-2 {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(360px, 1fr));
+      gap: 16px;
     }
     .card {
       background: var(--surface); border: 1px solid var(--border);
-      border-radius: 10px; padding: 16px;
+      border-radius: 12px; padding: 16px; box-shadow: 0 8px 24px rgba(0,0,0,.22);
     }
-    .metric-label { color: var(--muted); font-size: 0.8rem; text-transform: uppercase; letter-spacing: .04em; }
-    .metric-value { font-size: 1.8rem; font-weight: 700; margin-top: 4px; color: var(--accent); }
-    .actions {
-      display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 20px; align-items: center;
+    .metric-label { color: var(--muted); font-size: 0.76rem; text-transform: uppercase; letter-spacing: .05em; }
+    .metric-value { font-size: 1.75rem; font-weight: 700; margin-top: 4px; color: var(--accent); }
+    .metric-sub { font-size: 0.78rem; color: var(--muted); margin-top: 2px; }
+    .toolbar, .actions {
+      display: flex; flex-wrap: wrap; gap: 10px; align-items: center;
     }
-    button, select, input {
+    .filter-bar { margin-bottom: 18px; display: grid; grid-template-columns: repeat(auto-fit, minmax(175px, 1fr)); gap: 10px; align-items: end; }
+    .field label { display: block; font-size: 0.74rem; color: var(--muted); margin-bottom: 4px; text-transform: uppercase; letter-spacing: .04em; }
+    button, select, input, textarea {
       background: var(--surface-2); color: var(--text); border: 1px solid var(--border);
-      border-radius: 8px; padding: 8px 12px; font-size: 0.9rem;
+      border-radius: 8px; padding: 8px 11px; font-size: 0.87rem; width: 100%;
     }
-    button { cursor: pointer; font-weight: 600; }
-    button.primary { background: #0284c7; border-color: #0369a1; }
+    .toolbar button, .actions button, .inline-btn { width: auto; }
+    textarea { min-height: 74px; resize: vertical; font-family: inherit; }
+    button { cursor: pointer; font-weight: 600; transition: transform .08s ease, border-color .15s ease; }
+    button:hover:not(:disabled) { border-color: var(--accent); }
+    button:active:not(:disabled) { transform: translateY(1px); }
+    button.primary { background: linear-gradient(135deg, #0284c7, #2563eb); border-color: #0ea5e9; color: #fff; }
+    button.ok { background: #15803d; border-color: #22c55e; color: #fff; }
+    button.warn { background: #b45309; border-color: #f59e0b; color: #fff; }
+    button.sm { padding: 4px 9px; font-size: 0.78rem; border-radius: 6px; }
     button:disabled { opacity: 0.45; cursor: not-allowed; }
-    button:hover:not(:disabled) { opacity: 0.92; }
+    .tabs { display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 14px; }
+    .tab-btn { background: var(--surface-2); border: 1px solid var(--border); color: var(--muted); padding: 8px 14px; border-radius: 9px; }
+    .tab-btn.active { background: var(--surface-3); border-color: var(--accent); color: var(--text); }
+    .tab-panel { display: none; }
+    .tab-panel.active { display: block; }
     .pill {
-      display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.75rem; font-weight: 600;
+      display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.72rem; font-weight: 600;
     }
     .pill-ok { background: rgba(34,197,94,.16); color: var(--ok); }
     .pill-warn { background: rgba(245,158,11,.16); color: var(--warn); }
+    .pill-bad { background: rgba(239,68,68,.16); color: var(--bad); }
     .pill-muted { background: rgba(148,163,184,.16); color: var(--muted); }
-    table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
-    th, td { text-align: left; padding: 10px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
-    th { color: var(--muted); font-weight: 600; font-size: 0.8rem; text-transform: uppercase; }
+    .pill-accent { background: rgba(56,189,248,.16); color: var(--accent); }
+    table { width: 100%; border-collapse: collapse; font-size: 0.85rem; }
+    th, td { text-align: left; padding: 9px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+    th { color: var(--muted); font-weight: 600; font-size: 0.75rem; text-transform: uppercase; }
     a { color: var(--accent); text-decoration: none; }
     a:hover { text-decoration: underline; }
     pre {
-      background: var(--bg); border: 1px solid var(--border); padding: 10px; border-radius: 6px;
-      white-space: pre-wrap; font-size: 0.82rem; margin: 6px 0 0;
+      background: var(--bg); border: 1px solid var(--border); padding: 10px; border-radius: 8px;
+      white-space: pre-wrap; font-size: 0.8rem; margin: 6px 0 0; max-height: 280px; overflow: auto;
     }
-    #console {
-      display: none; margin-bottom: 20px; background: var(--surface);
-      border: 1px solid var(--accent); border-radius: 8px; padding: 12px;
-      font-family: ui-monospace, Consolas, monospace; font-size: 0.82rem; white-space: pre-wrap;
+    #consoleWrap { display: none; margin-bottom: 18px; border-color: var(--accent); }
+    #consoleHeader { display: flex; justify-content: space-between; align-items: center; margin-bottom: 6px; }
+    .chart-title { font-size: 0.88rem; font-weight: 600; margin: 0 0 10px; display: flex; justify-content: space-between; align-items: center; }
+    .chart-svg { width: 100%; display: block; }
+    .legend { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 8px; font-size: 0.75rem; color: var(--muted); }
+    .legend-dot { width: 9px; height: 9px; border-radius: 50%; display: inline-block; margin-right: 4px; }
+    .inline-row { display: flex; gap: 6px; align-items: center; }
+    .empty-msg { color: var(--muted); padding: 18px; text-align: center; font-size: 0.88rem; }
+    .modal-backdrop {
+      position: fixed; inset: 0; background: rgba(2,6,23,.72); display: none;
+      align-items: center; justify-content: center; padding: 18px; z-index: 50;
     }
-    .section-title { margin: 28px 0 12px; font-size: 1.15rem; }
+    .modal-card { background: var(--surface); border: 1px solid var(--accent); border-radius: 12px; max-width: 680px; width: 100%; padding: 18px; }
   </style>
 </head>
 <body>
@@ -86,10 +119,17 @@
     <header>
       <div>
         <h1>{{ app_name }}</h1>
-        <div class="sub">v{{ version }} · Direct MongoDB ({{ db_name }}) · No CSV dependencies · <a href="/docs">OpenAPI Docs</a></div>
+        <div class="sub">
+          v{{ version }} · Direct MongoDB ({{ db_name }}) · No CSV dependencies ·
+          <a href="/docs" target="_blank" rel="noopener noreferrer">OpenAPI Docs</a>
+        </div>
       </div>
-      <div class="sub">
-        Sent: <strong>{{ sent_summary.total }}</strong> · Replied: <strong>{{ sent_summary.replied }}</strong>
+      <div class="toolbar">
+        <button class="primary" onclick="runSearchAndRefresh()">Search Leads &amp; Generate Emails</button>
+        <button class="warn" onclick="previewSearchSend()">Preview Ready Emails</button>
+        <button onclick="runAction('/api/outreach/check-replies', 'POST')">Check Gmail Replies</button>
+        <button onclick="runAction('/api/outreach/followups?after_days=3', 'GET')">Due Follow-ups</button>
+        <button onclick="window.location.reload()">Refresh View</button>
       </div>
     </header>
 
@@ -99,137 +139,828 @@
     </div>
     {% endif %}
 
-    <div class="grid">
+    <div class="grid-kpi">
       <div class="card">
         <div class="metric-label">Total Leads in DB</div>
-        <div class="metric-value">{{ lead_summary.total }}</div>
+        <div class="metric-value" id="kpiLeads">{{ lead_summary.total }}</div>
+        <div class="metric-sub" id="kpiLeadsFiltered"></div>
       </div>
       <div class="card">
-        <div class="metric-label">Emails Sent</div>
-        <div class="metric-value">{{ sent_summary.total }}</div>
+        <div class="metric-label">Emailable &amp; Ready</div>
+        <div class="metric-value" id="kpiReady">{{ emailable_ready_count }}</div>
+        <div class="metric-sub">Valid email + generated template</div>
       </div>
       <div class="card">
-        <div class="metric-label">Replies Found</div>
-        <div class="metric-value">{{ sent_summary.replied }}</div>
+        <div class="metric-label">Emails Sent / Replies</div>
+        <div class="metric-value">{{ sent_summary.total }} / {{ sent_summary.replied }}</div>
+        <div class="metric-sub">Awaiting reply: {{ sent_summary.awaiting }}</div>
       </div>
       <div class="card">
         <div class="metric-label">Actionable Job Drafts</div>
-        <div class="metric-value">{{ actionable_proposal_count }}</div>
+        <div class="metric-value" id="kpiJobs">{{ actionable_proposal_count }}</div>
+        <div class="metric-sub">16-source catalog integrated</div>
+      </div>
+      <div class="card">
+        <div class="metric-label">Ideas / Local LeadGen</div>
+        <div class="metric-value" id="kpiVentures">{{ ideas|length }} / {{ leadgen_sites|length }}</div>
+        <div class="metric-sub" id="kpiLeadgenRev">$0/mo active goal</div>
       </div>
     </div>
 
-    <div class="actions card">
-      <select id="batchSelect" {% if not lead_summary.by_batch %}disabled{% endif %}>
-        {% if lead_summary.by_batch %}
-          {% for b, cnt in lead_summary.by_batch.items() %}
-          <option value="{{ b }}">{{ b }} ({{ cnt }})</option>
-          {% endfor %}
-        {% else %}
-          <option value="">No batches in DB</option>
-        {% endif %}
-      </select>
-      <button class="primary" onclick="runDrySend()" {% if not lead_summary.by_batch %}disabled{% endif %}>Preview Batch Send (Dry-Run)</button>
-      <button onclick="runAction('/api/outreach/check-replies', 'POST')">Check Gmail Replies</button>
-      <button onclick="runAction('/api/outreach/followups?after_days=3', 'GET')">Due Follow-ups (3d+)</button>
-      <select id="sourceSelect">
-        <option value="all">All Auto Sources (PPH + Twine)</option>
-        <option value="peopleperhour">PeoplePerHour only</option>
-        <option value="twine">Twine only</option>
-      </select>
-      <button onclick="runScan()">Scan Jobs → DB</button>
-      <button onclick="runAction('/api/leads/sync-md', 'POST')">Sync MD Files → DB</button>
+    <div class="card filter-bar">
+      <div class="field">
+        <label for="filterBatch">Lead Batch Dropdown</label>
+        <select id="filterBatch" onchange="applyFilters()"></select>
+      </div>
+      <div class="field">
+        <label for="filterStatus">Lead Status Dropdown</label>
+        <select id="filterStatus" onchange="applyFilters()">
+          <option value="">All Statuses</option>
+          <option value="Not Sent">Not Sent</option>
+          <option value="Sending">Sending</option>
+          <option value="Sent">Sent</option>
+          <option value="Replied">Replied</option>
+          <option value="Call Booked">Call Booked</option>
+          <option value="Won">Won</option>
+          <option value="Skipped">Skipped</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="filterEmailReady">Email Filter Dropdown</label>
+        <select id="filterEmailReady" onchange="applyFilters()">
+          <option value="">All Leads</option>
+          <option value="ready">Valid Email + Template Ready</option>
+          <option value="has_email">Has Any Email</option>
+          <option value="no_email">No Email Yet</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="filterPropTier">Proposal Tier Dropdown</label>
+        <select id="filterPropTier" onchange="applyFilters()">
+          <option value="">All Tiers</option>
+          <option value="high">HIGH</option>
+          <option value="medium">MEDIUM</option>
+          <option value="skip">SKIP</option>
+        </select>
+      </div>
+      <div class="field">
+        <label for="filterPropSource">Source Dropdown</label>
+        <select id="filterPropSource" onchange="applyFilters()"></select>
+      </div>
+      <div class="field">
+        <label for="filterSearch">Keyword Filter</label>
+        <input id="filterSearch" type="text" placeholder="Search business, city, skill..." oninput="applyFilters()" />
+      </div>
+      <div>
+        <button onclick="resetFilters()">Reset Filters</button>
+      </div>
     </div>
 
-    <div id="console"></div>
-
-    <h2 class="section-title">Leads ({{ leads|length }} shown)</h2>
-    <div class="card" style="overflow-x:auto;">
-      <table>
-        <thead>
-          <tr>
-            <th>Key</th>
-            <th>Business</th>
-            <th>City / Hub</th>
-            <th>Email</th>
-            <th>Status</th>
-            <th>Subject</th>
-          </tr>
-        </thead>
-        <tbody>
-          {% for lead in leads %}
-          <tr>
-            <td><code>{{ lead.lead_key }}</code></td>
-            <td>
-              <strong>{{ lead.name }}</strong><br/>
-              <span class="sub">{{ lead.category }}</span>
-              {% if lead.website_or_link and (lead.website_or_link.startswith('http://') or lead.website_or_link.startswith('https://')) %}
-              · <a href="{{ lead.website_or_link }}" target="_blank" rel="noopener noreferrer">link</a>
-              {% endif %}
-            </td>
-            <td>{{ lead.location }}</td>
-            <td>{{ lead.email or '—' }}</td>
-            <td>
-              <span class="pill {% if lead.status == 'Replied' %}pill-ok{% elif lead.status == 'Sent' %}pill-warn{% else %}pill-muted{% endif %}">
-                {{ lead.status }}
-              </span>
-            </td>
-            <td>{{ lead.email_subject or '—' }}</td>
-          </tr>
-          {% endfor %}
-        </tbody>
-      </table>
-    </div>
-
-    <h2 class="section-title">Freelance Job Drafts (PeoplePerHour / Twine / Manual)</h2>
-    <div class="grid" style="grid-template-columns: 1fr;">
-      {% for p in proposals %}
-      {% if p.tier != 'skip' %}
+    <div class="grid-charts">
       <div class="card">
-        <div style="display:flex; justify-content:space-between; gap:12px; flex-wrap:wrap;">
-          <div>
-            <span class="pill {% if p.tier == 'high' %}pill-ok{% else %}pill-warn{% endif %}">{{ p.tier|upper }} · {{ p.score }}</span>
-            <span class="pill pill-muted">{{ p.source }}</span>
-            <strong>{{ p.title }}</strong>
+        <div class="chart-title">
+          <span>Lead Pipeline Breakdown</span>
+          <span class="pill pill-accent" id="chartStatusTotal">0 leads</span>
+        </div>
+        <div id="chartLeadStatus"></div>
+      </div>
+      <div class="card">
+        <div class="chart-title">
+          <span>Leads by Batch (Total vs Email-Ready)</span>
+          <span class="pill pill-muted">Filtered live</span>
+        </div>
+        <div id="chartBatchBars"></div>
+      </div>
+      <div class="card">
+        <div class="chart-title">
+          <span>Job Proposals by Tier &amp; Source</span>
+          <span class="pill pill-ok" id="chartJobsTotal">0 jobs</span>
+        </div>
+        <div id="chartProposalTiers"></div>
+      </div>
+      <div class="card">
+        <div class="chart-title">
+          <span>Local LeadGen $10k Goal &amp; Ideas</span>
+          <span class="pill pill-warn" id="chartVenturePill">$1,000/mo x 10m</span>
+        </div>
+        <div id="chartVentures"></div>
+      </div>
+    </div>
+
+    <div class="card" id="consoleWrap">
+      <div id="consoleHeader">
+        <strong>Live API Response</strong>
+        <button class="sm" onclick="document.getElementById('consoleWrap').style.display='none'">Close</button>
+      </div>
+      <pre id="console"></pre>
+    </div>
+
+    <div class="tabs">
+      <button class="tab-btn active" onclick="switchTab('tab-leads', this)">1. Leads &amp; Email Dispatch</button>
+      <button class="tab-btn" onclick="switchTab('tab-jobs', this)">2. Job Drafts &amp; 16 Sources</button>
+      <button class="tab-btn" onclick="switchTab('tab-ideas', this)">3. getIdea (5-Step Finder)</button>
+      <button class="tab-btn" onclick="switchTab('tab-leadgen', this)">4. localLeadGen ($10k Sites)</button>
+    </div>
+
+    <!-- TAB 1: LEADS & EMAILS -->
+    <div id="tab-leads" class="tab-panel active">
+      <div class="card" style="margin-bottom: 14px;">
+        <div class="actions">
+          <div style="min-width: 220px;">
+            <select id="sendBatchSelect"></select>
           </div>
-          <div class="sub">
-            {{ p.budget or 'Budget N/A' }} · {{ p.country }}
-            {% if p.project_url and (p.project_url.startswith('http://') or p.project_url.startswith('https://')) %}
-            · <a href="{{ p.project_url }}" target="_blank" rel="noopener noreferrer">Open Link</a>
-            {% endif %}
+          <div style="width: 95px;">
+            <input id="sendLimit" type="number" min="1" max="50" value="10" />
+          </div>
+          <button class="primary" onclick="sendBatchAction(false)">Preview Batch Send</button>
+          <button class="ok" onclick="sendBatchAction(true)">Confirm &amp; Send Approved</button>
+          <button class="warn" onclick="sendApprovedSearchAll()">Send Across Ready DB Leads</button>
+          <span class="sub">Clicking Send dispatches Gmail SMTP emails only to valid Not Sent leads after confirmation.</span>
+        </div>
+      </div>
+
+      <div class="card" style="overflow-x:auto;">
+        <table>
+          <thead>
+            <tr>
+              <th>Key</th>
+              <th>Business &amp; Link</th>
+              <th>Batch / City</th>
+              <th>Email</th>
+              <th>Status Control</th>
+              <th>Template &amp; Send</th>
+            </tr>
+          </thead>
+          <tbody id="leadsTableBody"></tbody>
+        </table>
+      </div>
+    </div>
+
+    <!-- TAB 2: PROPOSALS & 16 SOURCES -->
+    <div id="tab-jobs" class="tab-panel">
+      <div class="grid-2" style="margin-bottom: 14px;">
+        <div class="card">
+          <h3 style="margin-top:0;">16-Source SOURCE_CATALOG Matrix</h3>
+          <div id="sourceCatalogBox"></div>
+        </div>
+        <div class="card">
+          <h3 style="margin-top:0;">Import Manual Project Brief (Zero CSV)</h3>
+          <div class="grid-2" style="gap: 8px;">
+            <select id="impSource">
+              <option value="Upwork">Upwork</option>
+              <option value="Fiverr">Fiverr</option>
+              <option value="Contra">Contra</option>
+              <option value="Guru">Guru</option>
+              <option value="Freelancer.com">Freelancer.com</option>
+            </select>
+            <select id="impCountry">
+              <option value="uk">United Kingdom</option>
+              <option value="us">United States</option>
+            </select>
+            <input id="impTitle" placeholder="Project title (e.g. Build clinic site)" />
+            <input id="impBudget" placeholder="Budget (e.g. GBP 600)" />
+            <input id="impUrl" placeholder="https://..." />
+            <input id="impDate" placeholder="Posted YYYY-MM-DD" />
+          </div>
+          <textarea id="impDesc" style="margin-top:8px;" placeholder="Scope/description..."></textarea>
+          <div style="margin-top:8px;">
+            <button class="primary inline-btn" onclick="submitManualImport()">Save Manual Job → MongoDB</button>
           </div>
         </div>
-        <div class="sub" style="margin-top:4px;">{{ p.reason }}</div>
-        <pre>{{ p.proposal_body }}</pre>
       </div>
-      {% endif %}
-      {% endfor %}
+      <div id="proposalsList" class="grid-2"></div>
+    </div>
+
+    <!-- TAB 3: getIdea -->
+    <div id="tab-ideas" class="tab-panel">
+      <div class="grid-2">
+        <div class="card">
+          <h3 style="margin-top:0;">Evaluate Problem via TrustMRR + Flippa + IdeaBrowser</h3>
+          <div class="field"><label>Step 1: Problem You Keep Noticing</label><textarea id="ideaProblem" placeholder="e.g. Dental clinics lose 30% of after-hours WhatsApp leads"></textarea></div>
+          <div class="grid-2" style="gap:8px; margin-top:8px;">
+            <div class="field"><label>Category</label><select id="ideaCategory"><option>SaaS</option><option>AI Automation</option><option>Micro-Tool</option><option>Agency Productized</option></select></div>
+            <div class="field"><label>Target MRR (USD)</label><input id="ideaMrr" type="number" value="2500" /></div>
+          </div>
+          <div class="field" style="margin-top:8px;"><label>Skills (comma separated)</label><input id="ideaSkills" value="FastAPI, Next.js, AI Automation" /></div>
+          <div style="margin-top:10px;"><button class="primary inline-btn" onclick="submitIdea()">Run getIdea (5 Steps → MongoDB)</button></div>
+        </div>
+        <div class="card">
+          <h3 style="margin-top:0;">Saved Ideas</h3>
+          <div class="field"><label>Inspect Saved Idea</label><select id="ideaSelect" onchange="renderSelectedIdea()"></select></div>
+          <div id="ideaDetailBox" style="margin-top:10px;"></div>
+        </div>
+      </div>
+    </div>
+
+    <!-- TAB 4: localLeadGen -->
+    <div id="tab-leadgen" class="tab-panel">
+      <div class="grid-2">
+        <div class="card">
+          <h3 style="margin-top:0;">Create US Town Lead-Gen Site ($1,000/mo Goal)</h3>
+          <div class="grid-2" style="gap:8px;">
+            <div class="field"><label>Service Niche</label><input id="lgService" value="Roof Repair" /></div>
+            <div class="field"><label>Flat Monthly Fee ($)</label><input id="lgFee" type="number" value="1000" /></div>
+            <div class="field"><label>US Town</label><input id="lgCity" value="Bend" /></div>
+            <div class="field"><label>State</label><input id="lgState" value="OR" /></div>
+            <div class="field"><label>Est. Monthly Searches</label><input id="lgSearches" type="number" value="720" /></div>
+            <div class="field"><label>Verified Maps Companies (optional)</label><input id="lgCompanies" type="number" placeholder="Leave blank for live OSM lookup" /></div>
+          </div>
+          <div class="field" style="margin-top:8px;"><label>Q&amp;A Question (1 page per question, AI/Google first-line answer)</label><input id="lgQuestion" value="How much does roof repair cost in Bend, OR?" /></div>
+          <div class="field" style="margin-top:8px;"><label>Required Lead-Connector Disclosure</label><input id="lgDisclosure" value="Disclosure: This independent site connects homeowners with licensed local service companies." /></div>
+          <div style="margin-top:10px;"><button class="primary inline-btn" onclick="submitLeadGen()">Build 6-Step Plan → MongoDB</button></div>
+        </div>
+        <div class="card">
+          <h3 style="margin-top:0;">Saved Local Lead-Gen Sites</h3>
+          <div class="field"><label>Select Site Plan</label><select id="lgSelect" onchange="renderSelectedLeadGen()"></select></div>
+          <div id="lgDetailBox" style="margin-top:10px;"></div>
+        </div>
+      </div>
     </div>
   </div>
 
+  <!-- SAFE DRAFT MODAL -->
+  <div id="draftModal" class="modal-backdrop">
+    <div class="modal-card">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+        <strong id="modalTitle">Draft Preview</strong>
+        <button class="sm" onclick="closeModal()">Close</button>
+      </div>
+      <div class="sub" id="modalMeta"></div>
+      <pre id="modalBody" style="max-height:360px;"></pre>
+      <div class="toolbar" style="margin-top:12px;">
+        <button class="ok" id="modalSendBtn">Send Approved Email Now</button>
+      </div>
+    </div>
+  </div>
+
+  <script id="dashboard-bootstrap" type="application/json">{{ dashboard_payload | tojson }}</script>
   <script>
-    async function runAction(url, method = 'POST', body = null) {
+    const STATE = JSON.parse(document.getElementById('dashboard-bootstrap').textContent);
+    const STATUS_COLORS = {
+      'Not Sent': '#64748b',
+      'Sending': '#0ea5e9',
+      'Sent': '#f59e0b',
+      'Replied': '#22c55e',
+      'Call Booked': '#a855f7',
+      'Won': '#10b981',
+      'Skipped': '#ef4444'
+    };
+
+    function isSafeUrl(url) {
+      if (typeof url !== 'string') return false;
+      const lower = url.trim().toLowerCase();
+      return lower.startsWith('http://') || lower.startsWith('https://');
+    }
+
+    function clearEl(el) {
+      while (el.firstChild) el.removeChild(el.firstChild);
+    }
+
+    function el(tag, attrs = {}, text = null) {
+      const node = document.createElement(tag);
+      for (const [k, v] of Object.entries(attrs)) {
+        if (k === 'className') node.className = v;
+        else node.setAttribute(k, v);
+      }
+      if (text !== null) node.textContent = String(text);
+      return node;
+    }
+
+    function svgEl(tag, attrs = {}, text = null) {
+      const node = document.createElementNS('http://www.w3.org/2000/svg', tag);
+      for (const [k, v] of Object.entries(attrs)) {
+        if (k === 'className') node.setAttribute('class', String(v));
+        else node.setAttribute(k, String(v));
+      }
+      if (text !== null) node.textContent = String(text);
+      return node;
+    }
+
+    function showConsole(obj) {
+      const wrap = document.getElementById('consoleWrap');
       const box = document.getElementById('console');
-      box.style.display = 'block';
-      box.textContent = `Running ${method} ${url}...`;
+      wrap.style.display = 'block';
+      box.textContent = typeof obj === 'string' ? obj : JSON.stringify(obj, null, 2);
+    }
+
+    async function apiCall(url, method = 'GET', body = null) {
+      const opts = { method, headers: { 'Content-Type': 'application/json' } };
+      if (body !== null) opts.body = JSON.stringify(body);
+      const res = await fetch(url, opts);
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || JSON.stringify(data));
+      return data;
+    }
+
+    async function runAction(url, method = 'POST', body = null) {
+      showConsole(`Running ${method} ${url}...`);
       try {
-        const opts = { method, headers: { 'Content-Type': 'application/json' } };
-        if (body !== null) opts.body = JSON.stringify(body);
-        const res = await fetch(url, opts);
-        const data = await res.json();
-        box.textContent = JSON.stringify(data, null, 2);
+        const data = await apiCall(url, method, body);
+        showConsole(data);
+        return data;
       } catch (err) {
-        box.textContent = 'Error: ' + err;
+        showConsole('Error: ' + err.message);
+        return null;
       }
     }
-    function runDrySend() {
-      const batch = document.getElementById('batchSelect').value;
+
+    async function runSearchAndRefresh() {
+      const data = await runAction('/api/search', 'GET');
+      if (data) {
+        if (Array.isArray(data.leads)) STATE.leads = data.leads;
+        if (Array.isArray(data.proposals)) STATE.proposals = data.proposals;
+        if (Array.isArray(data.sources)) STATE.source_catalog = data.sources;
+        populateFilterDropdowns();
+        renderSourceCatalog();
+        applyFilters();
+      }
+    }
+
+    async function previewSearchSend() {
+      await runAction('/api/search/send', 'POST', { approved: false });
+    }
+
+    function populateFilterDropdowns() {
+      const batchSel = document.getElementById('filterBatch');
+      const sendBatchSel = document.getElementById('sendBatchSelect');
+      const srcSel = document.getElementById('filterPropSource');
+
+      const curBatch = batchSel.value;
+      const batches = Array.from(new Set(STATE.leads.map(l => l.batch).filter(Boolean))).sort();
+      clearEl(batchSel);
+      clearEl(sendBatchSel);
+      batchSel.appendChild(el('option', { value: '' }, `All Batches (${STATE.leads.length})`));
+      batches.forEach(b => {
+        const cnt = STATE.leads.filter(l => l.batch === b).length;
+        batchSel.appendChild(el('option', { value: b }, `${b} (${cnt})`));
+        sendBatchSel.appendChild(el('option', { value: b }, `${b} (${cnt})`));
+      });
+      if (batches.includes(curBatch)) batchSel.value = curBatch;
+
+      const curSrc = srcSel.value;
+      const srcs = Array.from(new Set(STATE.proposals.map(p => p.source).filter(Boolean))).sort();
+      clearEl(srcSel);
+      srcSel.appendChild(el('option', { value: '' }, `All Sources (${STATE.proposals.length})`));
+      srcs.forEach(s => srcSel.appendChild(el('option', { value: s }, s)));
+      if (srcs.includes(curSrc)) srcSel.value = curSrc;
+
+      const ideaSel = document.getElementById('ideaSelect');
+      clearEl(ideaSel);
+      if (STATE.ideas.length === 0) ideaSel.appendChild(el('option', { value: '' }, 'No saved ideas yet'));
+      else STATE.ideas.forEach(i => ideaSel.appendChild(el('option', { value: i.idea_key }, `${i.status.toUpperCase()} · ${i.problem.slice(0, 48)}`)));
+
+      const lgSel = document.getElementById('lgSelect');
+      clearEl(lgSel);
+      if (STATE.leadgen_sites.length === 0) lgSel.appendChild(el('option', { value: '' }, 'No local sites yet'));
+      else STATE.leadgen_sites.forEach(s => lgSel.appendChild(el('option', { value: s.site_key }, `${s.recommended_domain} (${s.status})`)));
+    }
+
+    function getFilteredData() {
+      const batch = document.getElementById('filterBatch').value;
+      const status = document.getElementById('filterStatus').value;
+      const emailMode = document.getElementById('filterEmailReady').value;
+      const propTier = document.getElementById('filterPropTier').value;
+      const propSource = document.getElementById('filterPropSource').value;
+      const q = document.getElementById('filterSearch').value.trim().toLowerCase();
+
+      const leads = STATE.leads.filter(l => {
+        if (batch && l.batch !== batch) return false;
+        if (status && l.status !== status) return false;
+        const hasEmail = Boolean(l.email && l.email.includes('@'));
+        const isReady = hasEmail && Boolean(l.email_body) && Boolean(l.email_subject);
+        if (emailMode === 'ready' && !isReady) return false;
+        if (emailMode === 'has_email' && !hasEmail) return false;
+        if (emailMode === 'no_email' && hasEmail) return false;
+        if (q) {
+          const hay = `${l.name} ${l.category} ${l.location} ${l.email} ${l.batch}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+
+      const proposals = STATE.proposals.filter(p => {
+        if (propTier && p.tier !== propTier) return false;
+        if (propSource && p.source !== propSource) return false;
+        if (q) {
+          const hay = `${p.title} ${p.source} ${p.country} ${p.reason}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+
+      return { leads, proposals };
+    }
+
+    function renderHorizontalBars(containerId, rows) {
+      const box = document.getElementById(containerId);
+      clearEl(box);
+      if (!rows.length) {
+        box.appendChild(el('div', { className: 'empty-msg' }, 'No data matching current filters'));
+        return;
+      }
+      const globalMax = Math.max(1, ...rows.map(r => r.total));
+      const rowH = 26;
+      const trackX = 134;
+      const trackW = 196;
+      const svg = svgEl('svg', { viewBox: `0 0 420 ${rows.length * rowH + 8}`, className: 'chart-svg' });
+      rows.forEach((r, idx) => {
+        const y = idx * rowH + 4;
+        const rowMax = Math.max(1, r.max !== undefined ? r.max : globalMax);
+        const w = r.total > 0 ? Math.max(4, Math.min(trackW, Math.round((r.total / rowMax) * trackW))) : 0;
+        svg.appendChild(svgEl('text', { x: 0, y: y + 14, fill: '#cbd5e1', 'font-size': '11' }, r.label.slice(0, 19)));
+        svg.appendChild(svgEl('rect', { x: trackX, y: y + 4, width: trackW, height: 13, rx: 4, fill: '#17233a' }));
+        if (w > 0) svg.appendChild(svgEl('rect', { x: trackX, y: y + 4, width: w, height: 13, rx: 4, fill: r.color || '#38bdf8' }));
+        if (r.sub !== undefined && r.sub > 0) {
+          const ws = Math.max(3, Math.min(trackW, Math.round((r.sub / rowMax) * trackW)));
+          svg.appendChild(svgEl('rect', { x: trackX, y: y + 4, width: ws, height: 13, rx: 4, fill: '#22c55e' }));
+        }
+        svg.appendChild(svgEl('text', { x: 416, y: y + 14, fill: '#e2e8f0', 'font-size': '11', 'font-weight': '600', 'text-anchor': 'end' }, r.text || String(r.total)));
+      });
+      box.appendChild(svg);
+    }
+
+    function renderCharts(leads, proposals) {
+      const readyTotal = STATE.leads.filter(l => l.status === 'Not Sent' && l.email && l.email.includes('@') && l.email_body && l.email_subject).length;
+      const actJobs = STATE.proposals.filter(p => p.tier !== 'skip').length;
+      document.getElementById('kpiLeads').textContent = String(STATE.leads.length);
+      document.getElementById('kpiReady').textContent = String(readyTotal);
+      document.getElementById('kpiJobs').textContent = String(actJobs);
+      document.getElementById('kpiVentures').textContent = `${STATE.ideas.length} / ${STATE.leadgen_sites.length}`;
+      document.getElementById('chartStatusTotal').textContent = `${leads.length} leads`;
+      document.getElementById('kpiLeadsFiltered').textContent = `Showing ${leads.length} filtered`;
+      document.getElementById('chartJobsTotal').textContent = `${proposals.length} jobs`;
+
+      const statusOrder = ['Not Sent', 'Sending', 'Sent', 'Replied', 'Call Booked', 'Won', 'Skipped'];
+      const statusRows = statusOrder
+        .map(st => ({ label: st, total: leads.filter(l => l.status === st).length, color: STATUS_COLORS[st] }))
+        .filter(r => r.total > 0);
+      renderHorizontalBars('chartLeadStatus', statusRows);
+
+      const batchMap = {};
+      leads.forEach(l => {
+        const b = l.batch || 'other';
+        if (!batchMap[b]) batchMap[b] = { total: 0, ready: 0 };
+        batchMap[b].total += 1;
+        if (l.email && l.email.includes('@') && l.email_body) batchMap[b].ready += 1;
+      });
+      const batchRows = Object.entries(batchMap).slice(0, 6).map(([b, c]) => ({
+        label: b, total: c.total, sub: c.ready, color: '#38bdf8', text: `${c.ready}/${c.total}`
+      }));
+      renderHorizontalBars('chartBatchBars', batchRows);
+
+      const tierRows = [
+        { label: 'HIGH tier', total: proposals.filter(p => p.tier === 'high').length, color: '#22c55e' },
+        { label: 'MEDIUM tier', total: proposals.filter(p => p.tier === 'medium').length, color: '#f59e0b' },
+        { label: 'SKIP tier', total: proposals.filter(p => p.tier === 'skip').length, color: '#ef4444' },
+      ].filter(r => r.total > 0);
+      renderHorizontalBars('chartProposalTiers', tierRows);
+
+      const rentedMonthly = STATE.leadgen_sites
+        .filter(s => s.status === 'rented_monthly')
+        .reduce((acc, s) => acc + (s.flat_monthly_fee_usd || 1000), 0);
+      const tenMonthProj = rentedMonthly * 10;
+      const ideaExpl = STATE.ideas.filter(i => i.status !== 'dropped').length;
+      document.getElementById('kpiLeadgenRev').textContent = `$${rentedMonthly.toLocaleString()}/mo · $${tenMonthProj.toLocaleString()}/10m`;
+      const planScale = Math.max(5, STATE.leadgen_sites.length, ideaExpl);
+      renderHorizontalBars('chartVentures', [
+        { label: '10m Goal ($10k)', total: tenMonthProj, max: 10000, color: '#22c55e', text: `$${tenMonthProj.toLocaleString()}/$10k` },
+        { label: 'LeadGen Plans', total: STATE.leadgen_sites.length, max: planScale, color: '#38bdf8', text: `${STATE.leadgen_sites.length} sites` },
+        { label: 'Active Ideas', total: ideaExpl, max: planScale, color: '#818cf8', text: `${ideaExpl} ideas` },
+      ]);
+    }
+
+    function renderLeadsTable(leads) {
+      const tbody = document.getElementById('leadsTableBody');
+      clearEl(tbody);
+      if (!leads.length) {
+        const tr = el('tr');
+        const td = el('td', { colspan: '6', className: 'empty-msg' }, 'No leads match your selected filters.');
+        tr.appendChild(td);
+        tbody.appendChild(tr);
+        return;
+      }
+
+      leads.slice(0, 150).forEach(lead => {
+        const tr = el('tr');
+        const tdKey = el('td');
+        tdKey.appendChild(el('code', {}, lead.lead_key));
+        tr.appendChild(tdKey);
+
+        const tdBiz = el('td');
+        tdBiz.appendChild(el('strong', {}, lead.name));
+        tdBiz.appendChild(el('div', { className: 'sub' }, lead.category || lead.segment || ''));
+        if (isSafeUrl(lead.website_or_link)) {
+          tdBiz.appendChild(el('a', { href: lead.website_or_link, target: '_blank', rel: 'noopener noreferrer' }, 'Open website'));
+        }
+        tr.appendChild(tdBiz);
+
+        tr.appendChild(el('td', {}, `${lead.batch} · ${lead.location || 'N/A'}`));
+        tr.appendChild(el('td', {}, lead.email || lead.phone_or_social || '—'));
+
+        const tdStatus = el('td');
+        const rowDiv = el('div', { className: 'inline-row' });
+        const stSel = el('select', { style: 'width:118px; padding:4px 6px; font-size:0.78rem;' });
+        ['Not Sent', 'Sent', 'Replied', 'Call Booked', 'Won', 'Skipped'].forEach(optVal => {
+          const o = el('option', { value: optVal }, optVal);
+          if (optVal === lead.status) o.selected = true;
+          stSel.appendChild(o);
+        });
+        const saveBtn = el('button', { className: 'sm' }, 'Save');
+        saveBtn.onclick = async () => {
+          const updated = await runAction(`/api/leads/${encodeURIComponent(lead.lead_key)}/status`, 'PATCH', { status: stSel.value });
+          if (updated) {
+            lead.status = updated.status;
+            applyFilters();
+          }
+        };
+        rowDiv.appendChild(stSel);
+        rowDiv.appendChild(saveBtn);
+        tdStatus.appendChild(rowDiv);
+        tr.appendChild(tdStatus);
+
+        const tdActions = el('td');
+        const actRow = el('div', { className: 'inline-row' });
+        if (lead.email_body && lead.email_subject) {
+          const viewBtn = el('button', { className: 'sm primary' }, 'View Draft');
+          viewBtn.onclick = () => openDraftModal(lead);
+          actRow.appendChild(viewBtn);
+        } else {
+          actRow.appendChild(el('span', { className: 'pill pill-muted' }, 'No Draft'));
+        }
+        tdActions.appendChild(actRow);
+        if (lead.email_subject) tdActions.appendChild(el('div', { className: 'sub', style: 'margin-top:4px;' }, lead.email_subject));
+        tr.appendChild(tdActions);
+
+        tbody.appendChild(tr);
+      });
+    }
+
+    function renderProposals(proposals) {
+      const box = document.getElementById('proposalsList');
+      clearEl(box);
+      if (!proposals.length) {
+        box.appendChild(el('div', { className: 'card empty-msg' }, 'No job proposals match current filters. Click "Search Leads & Generate Emails" above.'));
+        return;
+      }
+      proposals.forEach(p => {
+        const card = el('div', { className: 'card' });
+        const top = el('div', { style: 'display:flex; justify-content:space-between; gap:8px; flex-wrap:wrap;' });
+        const left = el('div');
+        const pillCls = p.tier === 'high' ? 'pill-ok' : (p.tier === 'medium' ? 'pill-warn' : 'pill-bad');
+        left.appendChild(el('span', { className: `pill ${pillCls}`, style: 'margin-right:6px;' }, `${p.tier.toUpperCase()} · ${p.score}`));
+        left.appendChild(el('span', { className: 'pill pill-muted', style: 'margin-right:6px;' }, p.source));
+        left.appendChild(el('strong', {}, p.title));
+        top.appendChild(left);
+
+        const right = el('div', { className: 'sub' }, `${p.budget || 'Budget N/A'} · ${p.country} `);
+        if (isSafeUrl(p.project_url)) {
+          right.appendChild(el('a', { href: p.project_url, target: '_blank', rel: 'noopener noreferrer' }, 'Open Link'));
+        }
+        top.appendChild(right);
+        card.appendChild(top);
+        card.appendChild(el('div', { className: 'sub', style: 'margin-top:4px;' }, p.reason));
+        if (p.proposal_body) card.appendChild(el('pre', {}, p.proposal_body));
+        box.appendChild(card);
+      });
+    }
+
+    function renderSourceCatalog() {
+      const box = document.getElementById('sourceCatalogBox');
+      clearEl(box);
+      const tbl = el('table');
+      const thead = el('thead');
+      const hr = el('tr');
+      ['Platform', 'Mode / Status', 'Count / Note'].forEach(h => hr.appendChild(el('th', {}, h)));
+      thead.appendChild(hr);
+      tbl.appendChild(thead);
+      const tbody = el('tbody');
+      (STATE.source_catalog || []).forEach(s => {
+        const name = s.source || s.name;
+        const tr = el('tr');
+        const tdA = el('td');
+        if (isSafeUrl(s.url)) tdA.appendChild(el('a', { href: s.url, target: '_blank', rel: 'noopener noreferrer' }, name));
+        else tdA.textContent = name;
+        tr.appendChild(tdA);
+        const stLabel = s.status || s.mode || 'catalog';
+        const pillCls = stLabel === 'ok' ? 'pill-ok' : (stLabel === 'blocked' || stLabel === 'error' ? 'pill-bad' : 'pill-muted');
+        const tdB = el('td');
+        tdB.appendChild(el('span', { className: `pill ${pillCls}` }, stLabel));
+        tr.appendChild(tdB);
+        tr.appendChild(el('td', { className: 'sub' }, (s.eligible_count !== undefined ? `${s.eligible_count} items · ` : '') + (s.note || s.error || '')));
+        tbody.appendChild(tr);
+      });
+      tbl.appendChild(tbody);
+      box.appendChild(tbl);
+    }
+
+    function renderSelectedIdea() {
+      const key = document.getElementById('ideaSelect').value;
+      const box = document.getElementById('ideaDetailBox');
+      clearEl(box);
+      const idea = STATE.ideas.find(i => i.idea_key === key);
+      if (!idea) {
+        box.appendChild(el('div', { className: 'empty-msg' }, 'Submit a problem on the left to save & track TrustMRR/Flippa/IdeaBrowser steps.'));
+        return;
+      }
+      box.appendChild(el('div', {}, `Problem: ${idea.problem}`));
+      const flippa = idea.step_3_flippa?.projection_at_target_mrr || {};
+      box.appendChild(el('div', { className: 'sub', style: 'margin-top:4px;' },
+        `Target ARR: $${(flippa.target_arr_usd || 0).toLocaleString()} · Flippa Est. Sale Range: $${((flippa.estimated_sale_range_by_arr_usd || [0,0])[0]).toLocaleString()}–$${((flippa.estimated_sale_range_by_arr_usd || [0,0])[1]).toLocaleString()}`
+      ));
+      const links = el('div', { className: 'actions', style: 'margin-top:8px;' });
+      [
+        ['TrustMRR', idea.step_2_trustmrr?.explore_url],
+        ['Flippa', idea.step_3_flippa?.search_url],
+        ['IdeaBrowser', idea.step_4_ideabrowser?.database_url],
+      ].forEach(([lbl, href]) => {
+        if (isSafeUrl(href)) links.appendChild(el('a', { href, target: '_blank', rel: 'noopener noreferrer', className: 'pill pill-accent' }, lbl));
+      });
+      box.appendChild(links);
+
+      const ctrl = el('div', { className: 'inline-row', style: 'margin-top:10px;' });
+      const st = el('select', { style: 'width:150px;' });
+      ['exploring', 'validating', 'building', 'dropped'].forEach(v => {
+        const o = el('option', { value: v }, v);
+        if (v === idea.status) o.selected = true;
+        st.appendChild(o);
+      });
+      const angle = el('input', { value: idea.chosen_angle || '', placeholder: 'Chosen wedge angle...' });
+      const save = el('button', { className: 'primary sm inline-btn' }, 'Save Stage');
+      save.onclick = async () => {
+        const upd = await runAction(`/api/getIdea/${encodeURIComponent(idea.idea_key)}`, 'PATCH', { status: st.value, chosen_angle: angle.value });
+        if (upd) { Object.assign(idea, upd); populateFilterDropdowns(); applyFilters(); renderSelectedIdea(); }
+      };
+      ctrl.appendChild(st); ctrl.appendChild(angle); ctrl.appendChild(save);
+      box.appendChild(ctrl);
+    }
+
+    function renderSelectedLeadGen() {
+      const key = document.getElementById('lgSelect').value;
+      const box = document.getElementById('lgDetailBox');
+      clearEl(box);
+      const site = STATE.leadgen_sites.find(s => s.site_key === key);
+      if (!site) {
+        box.appendChild(el('div', { className: 'empty-msg' }, 'Create a US town niche plan on the left to generate Q&A pages and track calls.'));
+        return;
+      }
+      box.appendChild(el('div', {}, `Domain: ${site.recommended_domain} (~$${site.estimated_domain_cost_yearly_usd}/yr) · Goal: $${site.flat_monthly_fee_usd}/mo × ${site.months_to_10k_goal}m = $${(site.projected_10_month_revenue_usd || 0).toLocaleString()}`));
+      box.appendChild(el('div', { className: 'sub', style: 'margin-top:4px;' }, site.connector_disclosure));
+      const btns = el('div', { className: 'actions', style: 'margin-top:10px;' });
+      const bDom = el('button', { className: 'sm' }, site.domain_purchased ? 'Domain Purchased ✓' : 'Mark Domain Bought');
+      bDom.onclick = async () => {
+        const u = await runAction(`/api/localLeadGen/${encodeURIComponent(site.site_key)}`, 'PATCH', { domain_purchased: true, status: 'domain_bought' });
+        if (u) { Object.assign(site, u); renderSelectedLeadGen(); }
+      };
+      const bGsc = el('button', { className: 'sm' }, site.google_search_console_submitted ? 'GSC Submitted ✓' : 'Mark GSC Submitted');
+      bGsc.onclick = async () => {
+        const u = await runAction(`/api/localLeadGen/${encodeURIComponent(site.site_key)}`, 'PATCH', { google_search_console_submitted: true, status: 'gsc_submitted' });
+        if (u) { Object.assign(site, u); renderSelectedLeadGen(); }
+      };
+      const bCall = el('button', { className: 'sm ok' }, `+1 Free Call (${site.free_trial_calls_given})`);
+      bCall.onclick = async () => {
+        const u = await runAction(`/api/localLeadGen/${encodeURIComponent(site.site_key)}`, 'PATCH', { free_trial_calls_given: (site.free_trial_calls_given || 0) + 1, status: 'first_calls_free' });
+        if (u) { Object.assign(site, u); renderSelectedLeadGen(); }
+      };
+      const bRent = el('button', { className: 'sm primary' }, 'Mark Rented ($/mo)');
+      bRent.onclick = async () => {
+        const u = await runAction(`/api/localLeadGen/${encodeURIComponent(site.site_key)}`, 'PATCH', { status: 'rented_monthly' });
+        if (u) { Object.assign(site, u); applyFilters(); renderSelectedLeadGen(); }
+      };
+      btns.appendChild(bDom); btns.appendChild(bGsc); btns.appendChild(bCall); btns.appendChild(bRent);
+      box.appendChild(btns);
+
+      if (site.qa_pages?.length) {
+        box.appendChild(el('pre', { style: 'margin-top:10px;' }, `Q: ${site.qa_pages[0].question}\nFirst-line Answer: ${site.qa_pages[0].first_line_answer}\n\n${site.qa_pages[0].html_snippet}`));
+      }
+    }
+
+    function openDraftModal(lead) {
+      document.getElementById('modalTitle').textContent = `${lead.name} — ${lead.email_subject || 'Draft'}`;
+      document.getElementById('modalMeta').textContent = `Key: ${lead.lead_key} · To: ${lead.email || 'No email found'} · Status: ${lead.status}`;
+      document.getElementById('modalBody').textContent = lead.email_body || '';
+      const sendBtn = document.getElementById('modalSendBtn');
+      sendBtn.disabled = !(lead.email && lead.email.includes('@') && lead.status === 'Not Sent');
+      sendBtn.onclick = async () => {
+        const res = await runAction('/api/search/send', 'POST', { lead_key: lead.lead_key, approved: true });
+        if (res && res.sent_count >= 1) {
+          lead.status = 'Sent';
+          closeModal();
+          applyFilters();
+        }
+      };
+      document.getElementById('draftModal').style.display = 'flex';
+    }
+
+    function closeModal() { document.getElementById('draftModal').style.display = 'none'; }
+
+    async function sendBatchAction(approved) {
+      const batch = document.getElementById('sendBatchSelect').value;
+      const limit = Number(document.getElementById('sendLimit').value || 10);
       if (!batch) return;
-      runAction('/api/outreach/send', 'POST', { batch, limit: 10, dry_run: true });
+      if (approved && !window.confirm(`Send up to ${limit} approved emails for batch '${batch}' via Gmail SMTP?`)) return;
+      const res = await runAction('/api/outreach/send', 'POST', { batch, limit, dry_run: !approved, approved });
+      if (res && res.sent_count > 0) window.location.reload();
     }
-    function runScan() {
-      const source = document.getElementById('sourceSelect').value;
-      runAction('/api/jobs/scan', 'POST', { source, country: 'both', days: 30 });
+
+    async function sendApprovedSearchAll() {
+      const limit = Number(document.getElementById('sendLimit').value || 10);
+      if (!window.confirm(`Send up to ${limit} ready DB client emails via POST /api/search/send?`)) return;
+      const res = await runAction('/api/search/send', 'POST', { limit, approved: true });
+      if (res && res.sent_count > 0) window.location.reload();
     }
+
+    async function submitManualImport() {
+      const res = await runAction('/api/jobs/import', 'POST', {
+        default_source: document.getElementById('impSource').value,
+        country: document.getElementById('impCountry').value,
+        days: 30,
+        items: [{
+          country: document.getElementById('impCountry').value,
+          title: document.getElementById('impTitle').value,
+          project_type: 'fixed price',
+          budget: document.getElementById('impBudget').value,
+          posted_at: document.getElementById('impDate').value || new Date().toISOString().slice(0, 10),
+          project_url: document.getElementById('impUrl').value,
+          description: document.getElementById('impDesc').value,
+        }],
+      });
+      if (res && res.eligible_saved > 0) window.location.reload();
+    }
+
+    async function submitIdea() {
+      const skills = document.getElementById('ideaSkills').value.split(',').map(s => s.trim()).filter(Boolean);
+      const data = await runAction('/api/getIdea', 'POST', {
+        problem: document.getElementById('ideaProblem').value,
+        category: document.getElementById('ideaCategory').value,
+        skills,
+        target_mrr_usd: Number(document.getElementById('ideaMrr').value || 2000),
+      });
+      if (data) {
+        const idx = STATE.ideas.findIndex(i => i.idea_key === data.idea_key);
+        if (idx >= 0) STATE.ideas[idx] = data;
+        else STATE.ideas.unshift(data);
+        populateFilterDropdowns();
+        applyFilters();
+        renderSelectedIdea();
+      }
+    }
+
+    async function submitLeadGen() {
+      const compVal = document.getElementById('lgCompanies').value.trim();
+      const cand = {
+        city: document.getElementById('lgCity').value,
+        state: document.getElementById('lgState').value,
+        service: document.getElementById('lgService').value,
+        monthly_searches_estimate: Number(document.getElementById('lgSearches').value || 500),
+      };
+      if (compVal !== '') cand.competitor_companies_override = Number(compVal);
+      const data = await runAction('/api/localLeadGen', 'POST', {
+        service: document.getElementById('lgService').value,
+        candidates: [cand],
+        questions: [document.getElementById('lgQuestion').value].filter(Boolean),
+        flat_monthly_fee_usd: Number(document.getElementById('lgFee').value || 1000),
+        connector_disclosure: document.getElementById('lgDisclosure').value,
+        no_fake_gbp_listing: true,
+      });
+      if (data) {
+        const idx = STATE.leadgen_sites.findIndex(s => s.site_key === data.site_key);
+        if (idx >= 0) STATE.leadgen_sites[idx] = data;
+        else STATE.leadgen_sites.unshift(data);
+        populateFilterDropdowns();
+        applyFilters();
+        renderSelectedLeadGen();
+      }
+    }
+
+    function applyFilters() {
+      const { leads, proposals } = getFilteredData();
+      renderCharts(leads, proposals);
+      renderLeadsTable(leads);
+      renderProposals(proposals);
+    }
+
+    function resetFilters() {
+      document.getElementById('filterBatch').value = '';
+      document.getElementById('filterStatus').value = '';
+      document.getElementById('filterEmailReady').value = '';
+      document.getElementById('filterPropTier').value = '';
+      document.getElementById('filterPropSource').value = '';
+      document.getElementById('filterSearch').value = '';
+      applyFilters();
+    }
+
+    function switchTab(id, btn) {
+      document.querySelectorAll('.tab-panel').forEach(p => p.classList.remove('active'));
+      document.querySelectorAll('.tab-btn').forEach(b => b.classList.remove('active'));
+      document.getElementById(id).classList.add('active');
+      btn.classList.add('active');
+    }
+
+    populateFilterDropdowns();
+    renderSourceCatalog();
+    applyFilters();
+    renderSelectedIdea();
+    renderSelectedLeadGen();
   </script>
 </body>
 </html>

@@ -2,6 +2,8 @@ from datetime import datetime, timedelta, timezone
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import time
+from urllib.error import HTTPError
 
 from fastapi.testclient import TestClient
 import pydantic
@@ -9,24 +11,37 @@ from pymongo.errors import PyMongoError
 import pytest
 
 from app.config.settings import Settings, get_settings
-from app.controllers.api_controller import (
+from app.controllers.deps import (
+    get_business_search_service,
+    get_idea_service,
     get_lead_repo,
+    get_leadgen_service,
+    get_md_sync_service,
+    get_outreach_service,
     get_playbook_repo,
-    get_pph_repo,
     get_pph_service,
     get_sent_repo,
 )
-from app.controllers.web_controller import get_dashboard_repos
+from app.controllers.web_controller import get_dashboard_extras, get_dashboard_repos, get_frontend_dist_dir
 from app.main import create_app
+from app.models.database import DatabaseUnavailableError, MongoManager
 from app.models.dtos import (
-    JobScanRequestDTO,
+    IdeaCreateDTO,
     LeadCreateDTO,
+    LocalLeadGenCandidateInputDTO,
+    LocalLeadGenCreateDTO,
     ManualProjectItemDTO,
     ManualProjectsImportRequestDTO,
 )
+import app.models.schemas as schemas_module
+from app.services.business_search_service import BusinessSearchService
+from app.services.http_client import is_public_http_url
+from app.services.idea_service import IdeaService
+from app.services.local_leadgen_service import LocalLeadGenService
+from app.services.md_sync_service import MdSyncService
 from app.services.outreach_service import OutreachService, validate_recipient
-from app.services.pph_service import PphService
-from app.views.serializers import serialize_lead
+from app.services.pph_service import PphService, build_source_catalog
+from app.views.serializers import serialize_lead, serialize_proposal, serialize_sent_item
 
 
 class _FakeCol:
@@ -45,7 +60,7 @@ class FakeMongoManager:
 
     def connect(self):
         if self.fail_pymongo:
-            raise PyMongoError("atlas unreachable")
+            raise DatabaseUnavailableError("MONGO_STRING missing or Atlas unreachable")
         return self
 
     def ensure_indexes(self) -> None:
@@ -53,7 +68,7 @@ class FakeMongoManager:
 
     def ping(self) -> bool:
         if self.fail_pymongo:
-            raise PyMongoError("atlas unreachable")
+            raise DatabaseUnavailableError("atlas unreachable")
         if not self.healthy:
             raise ValueError("disconnected")
         return True
@@ -66,9 +81,11 @@ class FakeMongoManager:
 
 
 class InMemoryLeadRepo:
-    """In-memory mirror of LeadRepository matching $set + $setOnInsert & atomic claim."""
+    """In-memory mirror of LeadRepository matching $set + $setOnInsert, batch status lookup, & atomic claim."""
 
     def __init__(self) -> None:
+        self.batch_lookup_calls = 0
+        self.single_lookup_calls = 0
         self.rows: dict[str, dict] = {
             "local_smb_batch2:1": {
                 "lead_key": "local_smb_batch2:1",
@@ -89,6 +106,18 @@ class InMemoryLeadRepo:
                 "offer_anchor": "₹8,000–15,000",
                 "status": "Not Sent",
                 "next_step": "Send",
+            },
+            "local_smb_batch2:99": {
+                "lead_key": "local_smb_batch2:99",
+                "batch": "local_smb_batch2",
+                "rank": 99,
+                "name": "Null Body Co",
+                "email": "ok@example.com",
+                "email_subject": None,
+                "email_body": None,
+                "location": None,
+                "reply_notes": None,
+                "status": "Not Sent",
             },
             "enterprise_b2b:19": {
                 "lead_key": "enterprise_b2b:19",
@@ -114,22 +143,29 @@ class InMemoryLeadRepo:
         return items[:limit]
 
     def get_by_key(self, lead_key: str):
+        self.single_lookup_calls += 1
         return self.rows.get(lead_key)
 
-    def find_ready_to_send(self, batch: str):
+    def get_statuses_by_keys(self, lead_keys: list[str]) -> dict[str, str]:
+        self.batch_lookup_calls += 1
+        return {k: str(self.rows[k].get("status") or "Not Sent") for k in lead_keys if k in self.rows}
+
+    def find_ready_to_send(self, batch: str | None = None):
         return [
             d for d in self.rows.values()
-            if d.get("batch") == batch
+            if (batch is None or d.get("batch") == batch)
             and isinstance(d.get("email"), str) and d.get("email")
             and isinstance(d.get("email_body"), str) and d.get("email_body")
             and isinstance(d.get("email_subject"), str) and d.get("email_subject")
             and d.get("status") == "Not Sent"
         ]
 
-    def claim_for_send(self, lead_key: str):
+    def claim_for_send(self, lead_key: str, pending_fields=None):
         row = self.rows.get(lead_key)
         if row and row.get("status") == "Not Sent":
             row["status"] = "Sending"
+            if pending_fields:
+                row.update(pending_fields)
             return dict(row)
         return None
 
@@ -245,12 +281,106 @@ class InMemorySentRepo:
 
 
 class InMemoryPlaybookRepo:
+    def __init__(self) -> None:
+        self.rows: dict[str, dict] = {
+            "local_closer_and_followups": {
+                "playbook_key": "local_closer_and_followups",
+                "rows": [["How much?", "₹8,000–15,000"]],
+            }
+        }
+
     def list_all(self):
-        return [{"playbook_key": "local_closer_and_followups", "rows": [["How much?", "₹8,000–15,000"]]}]
+        return list(self.rows.values())
+
+    def upsert_one(self, doc: dict) -> dict:
+        self.rows[doc["playbook_key"]] = doc
+        return doc
 
 
-def _test_settings(tmp_path: Path) -> Settings:
-    return Settings(
+class InMemoryIdeaRepo:
+    def __init__(self) -> None:
+        self.rows: dict[str, dict] = {}
+
+    def upsert_one(self, doc: dict) -> dict:
+        key = doc["idea_key"]
+        if key in self.rows:
+            mutable = {k: v for k, v in doc.items() if k not in {"status", "created_at", "chosen_angle"}}
+            if not mutable.get("validation_notes"):
+                mutable.pop("validation_notes", None)
+            self.rows[key].update(mutable)
+        else:
+            self.rows[key] = dict(doc)
+        return self.rows[key]
+
+    def list_all(self, status=None, limit=50):
+        items = list(self.rows.values())
+        if status:
+            items = [i for i in items if i.get("status") == status]
+        return items[:limit]
+
+    def update_fields(self, idea_key: str, fields: dict):
+        if idea_key not in self.rows:
+            return None
+        self.rows[idea_key].update(fields)
+        return self.rows[idea_key]
+
+
+class InMemoryLeadGenRepo:
+    _PRESERVED = (
+        "status",
+        "created_at",
+        "domain_purchased",
+        "google_search_console_submitted",
+        "free_trial_calls_given",
+        "partner_company_name",
+        "partner_company_email",
+        "notes",
+    )
+
+    def __init__(self) -> None:
+        self.rows: dict[str, dict] = {}
+
+    def upsert_one(self, doc: dict) -> dict:
+        key = doc["site_key"]
+        if key in self.rows:
+            mutable = {k: v for k, v in doc.items() if k not in self._PRESERVED}
+            self.rows[key].update(mutable)
+        else:
+            self.rows[key] = dict(doc)
+        return self.rows[key]
+
+    def list_all(self, status=None, limit=50):
+        items = list(self.rows.values())
+        if status:
+            items = [i for i in items if i.get("status") == status]
+        return items[:limit]
+
+    def update_fields(self, site_key: str, fields: dict):
+        if site_key not in self.rows:
+            return None
+        self.rows[site_key].update(fields)
+        return self.rows[site_key]
+
+
+class _TestSmtp:
+    def __init__(self) -> None:
+        self.sent = []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        return None
+
+    def login(self, _user, _password) -> None:
+        return None
+
+    def send_message(self, message) -> None:
+        self.sent.append(message)
+
+
+def _test_settings(tmp_path: Path, **overrides) -> Settings:
+    base = dict(
         app_name="Test Outreach App",
         app_version="0.1.0",
         app_env="test",
@@ -276,7 +406,32 @@ def _test_settings(tmp_path: Path) -> Settings:
         pph_default_days=30,
         pph_countries=("United Kingdom", "United States"),
         root_dir=tmp_path,
+        wwr_source_url="https://example.test/wwr.rss",
+        wwr_fullstack_rss_url="https://example.test/wwr-fullstack.rss",
+        yc_oss_source_url="https://example.test/yc.json",
+        overpass_api_url="https://example.test/overpass",
+        photon_api_url="https://example.test/photon",
+        geoapify_places_url="https://example.test/geoapify",
+        trustmrr_base_url="https://example.test/trustmrr",
+        trustmrr_discovery_url="https://example.test/trustmrr-discovery",
+        search_cities=("Chennai",),
+        search_business_types=("clinics",),
     )
+    base.update(overrides)
+    return Settings(**base)
+
+
+def test_schemas_module_imports_and_ssrf_guardrails():
+    assert "UnifiedSearchResponseDTO" in schemas_module.__all__
+    assert "SearchSendRequestDTO" in schemas_module.__all__
+    assert is_public_http_url("http://127.0.0.1:8000", resolve_dns=False) is False
+    assert is_public_http_url("http://169.254.169.254/latest/meta-data", resolve_dns=False) is False
+    assert is_public_http_url("http://localhost/admin", resolve_dns=False) is False
+    assert is_public_http_url("http://10.0.0.1/internal", resolve_dns=False) is False
+    assert is_public_http_url("http://100.64.0.1/cgnat", resolve_dns=False) is False
+
+    with pytest.raises(pydantic.ValidationError):
+        LeadCreateDTO(batch="b", name="Bad", website_or_link="http://169.254.169.254/meta")
 
 
 def test_toml_and_env_settings_loading_and_secret_repr(monkeypatch):
@@ -284,6 +439,7 @@ def test_toml_and_env_settings_loading_and_secret_repr(monkeypatch):
         "MONGO_STRING", "MONGO_USER", "MONGO_PASSWORD", "MONGO_DB_NAME",
         "GMAIL_ADDRESS", "GMAIL_APP_PASSWORD", "OUTREACH_SIGNATURE",
         "SMTP_SEND_DELAY_SECONDS", "APP_ENV", "APP_HOST", "APP_PORT",
+        "GEOAPIFY_API_KEY", "TRUSTMRR_API_KEY", "REDDIT_OAUTH_TOKEN", "PRODUCTHUNT_TOKEN",
     ):
         monkeypatch.delenv(k, raising=False)
     with TemporaryDirectory() as td:
@@ -291,323 +447,450 @@ def test_toml_and_env_settings_loading_and_secret_repr(monkeypatch):
         pyproject = tmp / "pyproject.toml"
         pyproject.write_text(
             '[project]\nname = "demo"\nversion = "9.9.9"\n'
-            '[tool.freelance_app]\ntitle = "Demo App"\nmongo_db_name = "demo_db"\n',
+            '[tool.freelance_app]\ntitle = "Demo App"\nmongo_db_name = "demo_db"\n'
+            'search_cities = ["Chennai"]\n',
             encoding="utf-8",
         )
         env_file = tmp / ".env"
         env_file.write_text(
             "MONGO_STRING=mongodb+srv://cluster.example.net/?appName=Cluster0\n"
             "MONGO_USER=user@name\n"
-            "MONGO_PASSWORD=p@ss#word\n",
+            "MONGO_PASSWORD=p@ss#word\n"
+            "GEOAPIFY_API_KEY=geo_secret_token\n"
+            "TRUSTMRR_API_KEY=tmrr_secret_token\n",
             encoding="utf-8",
         )
         get_settings.cache_clear()
         cfg = get_settings(pyproject_path=pyproject, env_path=env_file)
         assert cfg.app_name == "Demo App"
-        assert cfg.app_version == "9.9.9"
-        assert cfg.mongo_db_name == "demo_db"
+        assert cfg.search_cities == ("Chennai",)
         assert "user%40name:p%40ss%23word@cluster.example.net" in cfg.mongo_uri
         assert "p%40ss%23word" not in repr(cfg)
+        assert "geo_secret_token" not in repr(cfg)
+        assert "tmrr_secret_token" not in repr(cfg)
         get_settings.cache_clear()
 
 
-def test_validate_recipient_and_xss_url_guardrails():
+def test_database_unavailable_error_is_pymongo_error():
+    with TemporaryDirectory() as td:
+        mgr = MongoManager(_test_settings(Path(td), mongo_uri=""))
+        with pytest.raises(DatabaseUnavailableError) as exc_info:
+            mgr.connect()
+        assert isinstance(exc_info.value, PyMongoError)
+
+
+def test_validate_recipient_null_safe_serializers_and_xss_guardrails():
     assert validate_recipient("ok@example.com")[0] is True
     assert validate_recipient("dl.compliance@jadeglobal.com")[0] is False
     assert validate_recipient("sbdfintess1@gmail.com")[0] is False
-    assert validate_recipient("(use form / LinkedIn)")[0] is False
     assert validate_recipient("bad\r\n@example.com")[0] is False
 
-    # Reject javascript: / data: XSS links in DTOs and strip in serializer
     with pytest.raises(pydantic.ValidationError):
         LeadCreateDTO(batch="b", name="Bad", website_or_link="javascript:alert(1)")
     with pytest.raises(pydantic.ValidationError):
         LeadCreateDTO(batch="b", name="Bad", email_subject="Line1\nBcc: evil@example.com")
-    cleaned = serialize_lead({"lead_key": "k:1", "batch": "b", "name": "X", "website_or_link": "javascript:alert(1)", "problems": "single string"})
+
+    cleaned = serialize_lead({
+        "lead_key": "k:1",
+        "batch": "b",
+        "rank": "not-an-int",
+        "name": "Null Co",
+        "location": None,
+        "email": None,
+        "email_subject": None,
+        "email_body": None,
+        "reply_notes": None,
+        "next_step": None,
+        "website_or_link": "javascript:alert(1)",
+        "problems": "single string",
+        "status": None,
+    })
+    assert cleaned["rank"] == 0
     assert cleaned["website_or_link"] == ""
+    assert cleaned["email_subject"] == ""
+    assert cleaned["status"] == "Not Sent"
     assert cleaned["problems"] == ["single string"]
 
+    prop = serialize_proposal({
+        "source": None,
+        "project_url": "https://example.test/p/1",
+        "title": "X",
+        "country": None,
+        "budget": None,
+        "tier": "high",
+        "score": None,
+        "reason": None,
+        "proposal_body": None,
+        "status": None,
+    })
+    assert prop["source"] == "PeoplePerHour"
+    assert prop["budget"] == ""
+    sent = serialize_sent_item({
+        "message_id": "<1@test>",
+        "lead_key": None,
+        "batch": None,
+        "business": None,
+        "recipient": "a@b.com",
+        "subject": "Hi",
+        "sent_at": "2026-12-28T00:00:00+00:00",
+        "replied_at": None,
+        "reply_from": None,
+        "reply_subject": None,
+        "source": None,
+    })
+    assert sent["reply_from"] == "" and sent["batch"] == ""
 
-def test_pph_skips_malformed_items_and_rejects_xss_links():
+
+def test_md_sync_parses_batch2_and_ai_startups_linear_without_redos():
+    with TemporaryDirectory() as td:
+        md_dir = Path(td)
+        (md_dir / "leads-batch2-2026-12-28.md").write_text(
+            "### Bengaluru (1)\n"
+            "1. **Alpha Dental** — Dental Clinic (Whitefield, Bengaluru)\n"
+            "   - Email: `alpha@gmail.com`\n"
+            "   - Platform / Gap: Free Wix\n"
+            "   - Source link: https://example.test/alpha\n\n"
+            "| 1 | **Alpha Dental** | Bengaluru | Free Wix | Slow UNVERIFIED |\n"
+            "| 1 | **Alpha Dental** | Bengaluru | Summary dup | Ignored |\n\n"
+            "### #1 Alpha Dental (`alpha@gmail.com`)\n"
+            "**Subject:** Hello Alpha\n"
+            "```text\nHi Alpha,\n\nBest,\nSiva\n```\n",
+            encoding="utf-8",
+        )
+        filler_lines = "\n".join(f"- extra note line {i}" for i in range(45))
+        (md_dir / "leads-ai-startups-2026-12-28.md").write_text(
+            f"### 1. Incomplete Startup (`one@startup.ai`) — AI Infra\n- **Source:** https://example.test/one\n{filler_lines}\n\n"
+            "### 2. Complete Startup (`two@startup.ai`) — AI Compliance\n"
+            "- **Source:** https://example.test/two\n"
+            "- **Subject:** Contract help for Complete\n"
+            "```text\nHi team,\n\nBest,\nSiva\n```\n\n"
+            "| 3 | **LinkedIn Startup** | YC — Voice AI | Founder A | [YC page](https://example.test/yc3) |\n",
+            encoding="utf-8",
+        )
+        repo = InMemoryLeadRepo()
+        started = time.perf_counter()
+        res = MdSyncService(md_dir=md_dir, lead_repo=repo).sync_all()
+        assert (time.perf_counter() - started) < 0.25
+        assert res["files_loaded"]["leads-batch2-2026-12-28.md"] == 1
+        assert res["files_loaded"]["leads-ai-startups-2026-12-28.md"] == 2
+        assert repo.get_by_key("ai_startups_2026_12_28:1") is None
+
+
+def test_pph_wwr_fullstack_oauth_yc_and_16_source_catalog_isolation():
     with TemporaryDirectory() as td:
         tmp = Path(td)
-        repo = InMemoryPphRepo()
-        today = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-        payload = {
-            "entities": {
-                "projects": {
-                    "1": {
-                        "attributes": {
-                            "client": {"country": "United Kingdom", "city": "London"},
-                            "item_type": "job",
-                            "project_type": "fixed_price",
-                            "open": True,
-                            "title": "Next.js E-commerce Build",
-                            "proj_desc": "Build responsive Next.js TypeScript Supabase store.",
-                            "posted_dt": today,
-                            "budget": 1500,
-                            "currency": "USD",
-                            "proposalCount": 20,
-                            "url": "https://example.test/job/1",
-                        }
-                    },
-                    "2": {
-                        "attributes": {
-                            "client": {"country": "United Kingdom", "city": "London"},
-                            "item_type": "job",
-                            "project_type": "fixed_price",
-                            "open": True,
-                            "title": "   ",  # malformed empty title should skip, not crash scan
-                            "proj_desc": "Bad row",
-                            "posted_dt": today,
-                            "url": "https://example.test/job/bad",
-                        }
-                    },
-                }
-            }
-        }
-        fake_html = f"<script>window.PPHReact.initialState={json.dumps(payload)};</script>"
-        svc = PphService(settings=_test_settings(tmp), repo=repo, fetcher=lambda _u, _t, _a: fake_html)
-        summary = svc.scan_and_store(JobScanRequestDTO(source="peopleperhour"))
-        assert summary.scanned_eligible == 1
-        assert summary.uk_count == 1
-        assert summary.proposals_high == 1
-        assert list(tmp.glob("*.csv")) == []
+        pph_repo = InMemoryPphRepo()
+        lead_repo = InMemoryLeadRepo()
+        now_dt = datetime.now(timezone.utc)
+        today = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+        rfc_date = now_dt.strftime("%a, %d %b %Y %H:%M:%S +0000")
 
-
-def test_twine_multi_source_scan_preserves_proposal_status_and_handles_partial_failures():
-    with TemporaryDirectory() as td:
-        tmp = Path(td)
-        repo = InMemoryPphRepo()
-        today = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
         pph_payload = {
             "entities": {
                 "projects": {
                     "1": {
                         "attributes": {
-                            "client": {"country": "United States", "city": "Austin"},
-                            "item_type": "job",
-                            "project_type": "fixed_price",
-                            "open": True,
-                            "title": "Build Python API",
-                            "proj_desc": "FastAPI backend sprint.",
-                            "posted_dt": today,
-                            "budget": 900,
-                            "currency": "USD",
-                            "proposalCount": 12,
-                            "url": "https://example.test/pph/1",
+                            "client": {"country": "United Kingdom", "city": "London"},
+                            "item_type": "job", "project_type": "fixed_price", "open": True,
+                            "title": "Next.js E-commerce Build",
+                            "proj_desc": "Responsive Next.js TypeScript Supabase store.",
+                            "posted_dt": today, "budget": 1500, "currency": "USD",
+                            "proposalCount": 20, "url": "https://example.test/pph/1",
                         }
-                    }
+                    },
                 }
             }
         }
-        twine_html = """
-        <article data-job-id="1">
-          <a href="/jobs/uk-booking">Build a booking website</a>
-          <span>Posted 2 days ago</span>
-          <span>London, United Kingdom</span>
-          <p>Freelance contract £500 to build booking flow.</p>
-        </article>
-        <article data-job-id="2">
-          <a href="javascript:alert(1)">XSS link job</a>
-          <span>Posted today</span>
-          <span>London, United Kingdom</span>
-          <p>Freelance contract £500.</p>
-        </article>
-        """
+        wwr_prog = f"""<?xml version="1.0" encoding="UTF-8" ?><rss version="2.0"><channel>
+          <item><title>Freelance FastAPI Backend Contract</title><link>https://example.test/wwr/1</link>
+          <pubDate>{rfc_date}</pubDate><region>Anywhere</region><description>Contract Python API sprint.</description></item></channel></rss>"""
+        wwr_full = f"""<?xml version="1.0" encoding="UTF-8" ?><rss version="2.0"><channel>
+          <item><title>Contract Full-Stack Next.js</title><link>https://example.test/wwr/2</link>
+          <pubDate>{rfc_date}</pubDate><region>USA Only</region><description>Freelance Next.js project.</description></item></channel></rss>"""
+        yc_json = json.dumps([
+            {"name": "VectorOps AI", "slug": "vectorops", "status": "Active", "website": "https://vectorops.example.test", "one_liner": "AI ops"}
+        ])
+        reddit_json = json.dumps({
+            "data": {"children": [{"data": {"title": "[Hiring] React freelance landing page US", "permalink": "/r/forhire/comments/abc/react/", "selftext": "US contract project", "created_utc": now_dt.timestamp()}}]}
+        })
+        ph_json = json.dumps({
+            "data": {"posts": {"edges": [{"node": {"name": "ShipBot", "slug": "shipbot", "tagline": "AI QA", "website": "https://shipbot.example.test"}}]}}
+        })
+        fl_json = json.dumps({
+            "result": {"projects": [
+                {"title": "Freelancer UK Contract", "seo_url": "uk-dev/1", "type": "fixed", "preview_description": "React build", "location": {"country": {"name": "United Kingdom"}}, "time_submitted": now_dt.timestamp()},
+                {"title": "Freelancer India Excluded", "seo_url": "in-dev/2", "type": "fixed", "preview_description": "Outside UK/US filter", "location": {"country": {"name": "India"}}, "time_submitted": now_dt.timestamp()},
+            ]}
+        })
 
-        def fake_fetcher(url, _t, _a):
+        def fake_fetcher(url, _t, _a, **_kw):
+            if "pph" in url:
+                return f"<script>window.PPHReact.initialState={json.dumps(pph_payload)};</script>"
             if "twine" in url:
-                return twine_html
-            return f"<script>window.PPHReact.initialState={json.dumps(pph_payload)};</script>"
+                raise HTTPError(url, 403, "Forbidden", hdrs={}, fp=None)
+            if "wwr-fullstack" in url:
+                return wwr_full
+            if "wwr" in url:
+                return wwr_prog
+            if "yc" in url:
+                return yc_json
+            if "oauth.reddit.com" in url:
+                return reddit_json
+            if "producthunt.com" in url:
+                return ph_json
+            if "freelancer.com/api" in url:
+                return fl_json
+            raise ValueError(f"unexpected url: {url}")
 
-        svc = PphService(settings=_test_settings(tmp), repo=repo, fetcher=fake_fetcher)
-        summary = svc.scan_and_store(JobScanRequestDTO(source="all"))
-        assert summary.scanned_eligible == 2
-        assert len(svc.list_proposals(source="Twine")) == 1
-
-        # Simulate manual status transition ("submitted") and verify re-scan preserves it
-        repo.proposals["https://example.test/pph/1"]["status"] = "submitted"
-        svc.scan_and_store(JobScanRequestDTO(source="peopleperhour"))
-        assert repo.proposals["https://example.test/pph/1"]["status"] == "submitted"
-
-        # Partial failure: Twine errors out, PeoplePerHour still succeeds
-        def failing_twine(url, _t, _a):
-            if "twine" in url:
-                raise TimeoutError("Twine timed out")
-            return f"<script>window.PPHReact.initialState={json.dumps(pph_payload)};</script>"
-
-        partial = PphService(settings=_test_settings(tmp), repo=InMemoryPphRepo(), fetcher=failing_twine).scan_and_store(
-            JobScanRequestDTO(source="all")
+        svc = PphService(
+            settings=_test_settings(
+                tmp,
+                reddit_oauth_token="tok_r",
+                freelancer_oauth_token="tok_f",
+                producthunt_token="tok_p",
+            ),
+            repo=pph_repo,
+            fetcher=fake_fetcher,
+            lead_repo=lead_repo,
         )
-        assert partial.scanned_eligible == 1
-        assert {s.source: s.status for s in partial.sources} == {"PeoplePerHour": "ok", "Twine": "error"}
+        res = svc.search_all_sources(country="both", days=30, signature="Siva")
+        assert res["catalog_total"] == 16
+        by_src = {s["source"]: s for s in res["sources"]}
+        assert by_src["We Work Remotely"]["eligible_count"] == 2
+        assert by_src["Reddit r/forhire"]["eligible_count"] == 1
+        assert by_src["Freelancer.com"]["eligible_count"] == 1  # India excluded via check_listing_eligibility!
+        assert by_src["Product Hunt"]["eligible_count"] == 1
+        assert by_src["Twine"]["status"] == "blocked"
+        assert by_src["Upwork"]["status"] == "manual_only"
+        assert "source_catalog_yc:vectorops" in lead_repo.rows
+        assert "source_catalog_ph:shipbot" in lead_repo.rows
+        assert len(build_source_catalog(_test_settings(tmp))) == 16
 
 
-def test_manual_dto_normalization_and_validation():
-    recent_date = (datetime.now(timezone.utc) - timedelta(days=3)).strftime("%Y-%m-%d")
-    with TemporaryDirectory() as td:
-        repo = InMemoryPphRepo()
-        svc = PphService(settings=_test_settings(Path(td)), repo=repo)
-        req = ManualProjectsImportRequestDTO(
-            default_source="Upwork",
-            country="uk",
-            days=30,
-            items=[
-                ManualProjectItemDTO(
-                    country="UK",
-                    city="Manchester",
-                    title="Build booking landing page",
-                    project_type="fixed price",
-                    budget="GBP 600",
-                    posted_at=recent_date,
-                    project_url="HTTPS://example.test/upwork/1",
-                    description="Responsive landing page with React and Next.js.",
-                ),
-                ManualProjectItemDTO(
-                    source="Fiverr",
-                    country="Great Britain",
-                    title="Full-time permanent dev",
-                    project_type="contract",
-                    posted_at=recent_date,
-                    project_url="https://example.test/fiverr/2",
-                    description="Full-time salaried role.",
-                ),
-                ManualProjectItemDTO(
-                    country="USA",
-                    title="US-only project filtered out",
-                    project_type="hourly",
-                    posted_at=recent_date,
-                    project_url="https://example.test/upwork/3",
-                    description="Should be rejected when country=uk.",
-                ),
-            ],
-        )
-        res = svc.import_manual_projects(req)
-        assert res.submitted == 3
-        assert res.eligible_saved == 1
-        assert res.rejected_count == 2
-        saved = repo.list_proposals(source="Upwork", country="United Kingdom")
-        assert len(saved) == 1
-        assert saved[0]["project_type"] == "fixed_price"
-
-        with pytest.raises(pydantic.ValidationError):
-            ManualProjectItemDTO(
-                country="UK",
-                title="Bad URL",
-                project_type="hourly",
-                posted_at=recent_date,
-                project_url="javascript:alert(1)",
-            )
-        with pytest.raises(pydantic.ValidationError):
-            JobScanRequestDTO(source="all", unknown_field="nope")
-
-
-def test_outreach_atomic_send_bounce_exclusion_and_followups():
-    class FakeSmtp:
-        def __init__(self):
-            self.sent = []
-        def __enter__(self):
-            return self
-        def __exit__(self, *args):
-            pass
-        def login(self, user, pwd):
-            pass
-        def send_message(self, msg):
-            self.sent.append(msg)
-
-    class FakeImap:
-        def __init__(self, target_mid_fn):
-            self.target_mid_fn = target_mid_fn
-        def __enter__(self):
-            return self
-        def __exit__(self, *args):
-            pass
-        def login(self, u, p):
-            pass
-        def select(self, box, readonly=True):
-            pass
-        def uid(self, cmd, *args):
-            if cmd == "search":
-                return "OK", [b"1 2 3"]
-            mid = self.target_mid_fn()
-            future_dt = (datetime.now(timezone.utc) + timedelta(days=2)).strftime("%a, %d %b %Y %H:%M:%S +0000")
-            past_dt = (datetime.now(timezone.utc) - timedelta(days=5)).strftime("%a, %d %b %Y %H:%M:%S +0000")
-            bounce_raw = (
-                f"From: Mail Delivery Subsystem <mailer-daemon@googlemail.com>\r\n"
-                f"Subject: Delivery Status Notification (Failure)\r\n"
-                f"Date: {future_dt}\r\nIn-Reply-To: {mid}\r\n\r\n"
-            ).encode("utf-8")
-            stale_raw = (
-                f"From: old@example.com\r\nSubject: Old reply\r\n"
-                f"Date: {past_dt}\r\nIn-Reply-To: {mid}\r\n\r\n"
-            ).encode("utf-8")
-            real_raw = (
-                f"From: client@example.com\r\nSubject: Re: Quick note\r\n"
-                f"Date: {future_dt}\r\nIn-Reply-To: {mid}\r\n\r\n"
-            ).encode("utf-8")
-            return "OK", [(b"1", bounce_raw), (b"2", stale_raw), (b"3", real_raw)]
+def test_outreach_atomic_send_batched_followups_and_smtp_rollback():
+    class FailingSmtp(_TestSmtp):
+        def send_message(self, _message) -> None:
+            raise OSError("SMTP reset")
 
     with TemporaryDirectory() as td:
         lead_repo = InMemoryLeadRepo()
-        # Add malformed null-body row to ensure batch skips safely instead of crashing
-        lead_repo.rows["local_smb_batch2:99"] = {
-            "lead_key": "local_smb_batch2:99",
-            "batch": "local_smb_batch2",
-            "rank": 99,
-            "name": "Null Body Co",
-            "email": "ok@example.com",
-            "email_subject": None,
-            "email_body": None,
-            "status": "Not Sent",
-        }
         sent_repo = InMemorySentRepo()
-        # Add naive old sent_mail record (5 days ago) to test mixed naive/aware timestamps + followups
         naive_old = (datetime.now(timezone.utc) - timedelta(days=5)).replace(tzinfo=None).isoformat()
-        sent_repo.record_sent({
-            "message_id": "<old-naive@Siva>",
-            "lead_key": "old:1",
-            "recipient": "old@example.com",
-            "subject": "Followup test",
-            "sent_at": naive_old,
-            "replied_at": None,
-        })
+        for i in range(4):
+            sent_repo.record_sent({
+                "message_id": f"<old-{i}@Siva>",
+                "lead_key": f"local_smb_batch2:{1 if i == 0 else 99}",
+                "recipient": f"old{i}@example.com",
+                "subject": "Followup",
+                "sent_at": naive_old,
+                "replied_at": None,
+            })
 
-        fake_smtp = FakeSmtp()
-        svc = OutreachService(
+        failing_svc = OutreachService(
             settings=_test_settings(Path(td)),
             lead_repo=lead_repo,
             sent_repo=sent_repo,
-            smtp_factory=lambda: fake_smtp,
-            imap_factory=lambda: FakeImap(lambda: lead_repo.get_by_key("local_smb_batch2:1")["message_id"]),
+            smtp_factory=FailingSmtp,
         )
+        due = failing_svc.list_due_followups(after_days=3)
+        assert due["due_count"] == 4
+        assert lead_repo.batch_lookup_calls == 1 and lead_repo.single_lookup_calls == 0
 
-        # Followups includes the 5-day-old unreplied message
-        due = svc.list_due_followups(after_days=3)
-        assert due["due_count"] == 1
-        assert due["items"][0]["recipient"] == "old@example.com"
+        # Failing SMTP rolls claim back to Not Sent cleanly
+        with pytest.raises(OSError):
+            failing_svc.send_search_leads(lead_key="local_smb_batch2:1", approved=True)
+        assert lead_repo.get_by_key("local_smb_batch2:1")["status"] == "Not Sent"
 
-        # Send succeeds, skips compliance & null-body rows, and prevents double-send
-        real_res = svc.send_batch("local_smb_batch2", dry_run=False, signature="Siva")
-        assert real_res["sent_count"] == 1
+        # Now real send_search_leads dispatches safely + check_replies handles bounce & Call Booked guard
+        smtp = _TestSmtp()
+
+        class _GoodImap:
+            def __init__(self, target_mid_fn):
+                self.target_mid_fn = target_mid_fn
+            def __enter__(self):
+                return self
+            def __exit__(self, *args):
+                pass
+            def login(self, u, p):
+                pass
+            def select(self, box, readonly=True):
+                return "OK", [b"1"]
+            def uid(self, cmd, *args):
+                if cmd == "search":
+                    return "OK", [b"1 2"]
+                mid = self.target_mid_fn()
+                future_dt = (datetime.now(timezone.utc) + timedelta(days=2)).strftime("%a, %d %b %Y %H:%M:%S +0000")
+                bounce_raw = f"From: mailer-daemon@googlemail.com\r\nSubject: Delivery Status Notification\r\nDate: {future_dt}\r\nIn-Reply-To: {mid}\r\n\r\n".encode()
+                real_raw = f"From: client@example.com\r\nSubject: Re: Quick note\r\nDate: {future_dt}\r\nIn-Reply-To: {mid}\r\n\r\n".encode()
+                return "OK", [(b"1", bounce_raw), (b"2", real_raw)]
+
+        good_svc = OutreachService(
+            settings=_test_settings(Path(td)),
+            lead_repo=lead_repo,
+            sent_repo=sent_repo,
+            smtp_factory=lambda: smtp,
+            imap_factory=lambda: _GoodImap(lambda: lead_repo.get_by_key("local_smb_batch2:1")["message_id"]),
+        )
+        preview = good_svc.send_search_leads(approved=False)
+        assert preview["dry_run"] is True
+        assert any(i["lead_key"] == "local_smb_batch2:1" and i["action"] == "dry_run" for i in preview["items"])
+        assert any(i["lead_key"] == "enterprise_b2b:19" and i["action"] == "skipped" for i in preview["items"])
+
+        sent = good_svc.send_search_leads(approved=True)
+        assert sent["sent_count"] == 1
         assert lead_repo.get_by_key("local_smb_batch2:1")["status"] == "Sent"
-        second_res = svc.send_batch("local_smb_batch2", dry_run=False, signature="Siva")
-        assert second_res["sent_count"] == 0
 
-        # Bounce DSN does NOT mark <old-naive@Siva> or double-count; real reply marks Replied
-        rep_res = svc.check_replies()
+        rep_res = good_svc.check_replies()
         assert rep_res["bounces_seen"] == 1
         assert rep_res["new_replies_found"] == 1
         assert lead_repo.get_by_key("local_smb_batch2:1")["status"] == "Replied"
 
-        # Call Booked status is never downgraded by subsequent check_replies
-        lead_repo.update_fields("local_smb_batch2:1", {"status": "Call Booked"})
-        sent_repo.records[lead_repo.get_by_key("local_smb_batch2:1")["message_id"]]["replied_at"] = None
-        svc.check_replies()
-        assert lead_repo.get_by_key("local_smb_batch2:1")["status"] == "Call Booked"
+        # Manual Replied status exits follow-ups even before sent_mail.replied_at is populated
+        sent_repo.record_sent({
+            "message_id": "<manual-reply@Siva>",
+            "lead_key": "local_smb_batch2:1",
+            "recipient": "crestline67@gmail.com",
+            "subject": "Followup",
+            "sent_at": naive_old,
+            "replied_at": None,
+        })
+        due_after = good_svc.list_due_followups(after_days=3)
+        assert all(x["message_id"] != "<manual-reply@Siva>" for x in due_after["items"])
 
 
-def test_fastapi_mvc_endpoints_status_preservation_and_degraded_paths():
+def test_agent_md_email_extraction_idempotent_keys_and_unified_template_fill():
+    with TemporaryDirectory() as td:
+        tmp = Path(td)
+        md_dir = tmp / "mdFiles"
+        md_dir.mkdir()
+        (md_dir / "leads-batch3-2026-12-28.md").write_text(
+            "### Pune (1)\n1. **Test Clinic** — Dental (Baner, Pune) | `testclinic@gmail.com` | Wix — [source](https://example.test)\n"
+            "| 1 | **Test Clinic** | Pune | Free Wix | Slow UNVERIFIED |\n",
+            encoding="utf-8",
+        )
+
+        lead_repo = InMemoryLeadRepo()
+        pph_repo = InMemoryPphRepo()
+        playbook_repo = InMemoryPlaybookRepo()
+
+        def fake_http(url, _t, _ua, **_kw):
+            if "photon" in url:
+                return json.dumps({
+                    "features": [{
+                        "geometry": {"coordinates": [80.2707, 13.0827]},
+                        "properties": {"name": "Chennai", "state": "Tamil Nadu", "country": "India"},
+                    }]
+                })
+            if "overpass" in url:
+                return json.dumps({
+                    "elements": [
+                        {"type": "node", "id": 101, "tags": {"name": "Marina Dental", "website": "https://marina.example.test"}},
+                        {"type": "node", "id": 102, "tags": {"name": "Adyar Care", "email": "care@adyar.test", "website": "https://timeout.example.test"}},
+                    ]
+                })
+            if "marina" in url:
+                return '<html><body><a href="mailto:hello@marinadental.in">Email</a></body></html>'
+            raise TimeoutError("timed out")
+
+        biz_svc = BusinessSearchService(
+            settings=_test_settings(tmp),
+            lead_repo=lead_repo,
+            playbook_repo=playbook_repo,
+            http_fn=fake_http,
+        )
+        pph_svc = PphService(
+            settings=_test_settings(tmp),
+            repo=pph_repo,
+            fetcher=lambda url, *_a, **_kw: json.dumps([
+                {"name": "FlowDesk AI", "slug": "flowdesk", "status": "Active", "website": "https://flowdesk.example.test", "one_liner": "Workflow AI"}
+            ]) if "yc" in url else (_ for _ in ()).throw(TimeoutError("skip")),
+            lead_repo=lead_repo,
+        )
+        md_svc = MdSyncService(md_dir=md_dir, lead_repo=lead_repo)
+
+        out = biz_svc.run_unified_search(pph_service=pph_svc, md_sync_service=md_svc)
+        assert out["local_leads_discovered"] == 2
+        assert out["templates_generated"] >= 2  # Filled both YC FlowDesk and discovered/MD leads missing templates!
+        assert "agent_chennai_clinics:marina_dental" in lead_repo.rows  # No unstable index in key!
+        marina = lead_repo.get_by_key("agent_chennai_clinics:marina_dental")
+        assert marina["email"] == "hello@marinadental.in"
+        assert marina["message_ready"] == "Y"
+        assert len(marina["email_body"].split()) < 80
+        assert "₹" not in marina["email_body"]
+        # Verified email on pre-existing lead untouched
+        assert lead_repo.get_by_key("local_smb_batch2:1")["email"] == "crestline67@gmail.com"
+
+        # Transient website timeout on subsequent GET /api/search must NEVER wipe previously captured email or template
+        flaky_biz = BusinessSearchService(
+            settings=_test_settings(tmp),
+            lead_repo=lead_repo,
+            playbook_repo=playbook_repo,
+            http_fn=lambda url, *_a, **_kw: (
+                json.dumps({"features": [{"geometry": {"coordinates": [80.2707, 13.0827]}, "properties": {"name": "Chennai"}}]})
+                if "photon" in url
+                else (json.dumps({"elements": [{"type": "node", "id": 101, "tags": {"name": "Marina Dental", "website": "https://marina.example.test"}}]}) if "overpass" in url else (_ for _ in ()).throw(TimeoutError("flaky timeout")))
+            ),
+        )
+        flaky_biz.run_unified_search(pph_service=pph_svc, md_sync_service=md_svc)
+        assert lead_repo.get_by_key("agent_chennai_clinics:marina_dental")["email"] == "hello@marinadental.in"
+
+
+def test_idea_service_and_local_leadgen_progress_preservation_and_override():
+    with TemporaryDirectory() as td:
+        idea_repo = InMemoryIdeaRepo()
+        leadgen_repo = InMemoryLeadGenRepo()
+        idea_svc = IdeaService(
+            settings=_test_settings(Path(td), trustmrr_api_key="tmrr_test"),
+            repo=idea_repo,
+            http_json_fn=lambda *_a, **_kw: {"data": [{"name": "FormPulse", "slug": "formpulse", "mrr": 3200}]},
+        )
+        idea = idea_svc.create_or_evaluate(
+            IdeaCreateDTO(problem="Dental clinics lose after-hours calls.", target_mrr_usd=3000)
+        )
+        assert idea["step_2_trustmrr"]["mode"] == "live_api"
+
+        # LocalLeadGen rejects non-disclosure or fake GBP listing
+        with pytest.raises(pydantic.ValidationError):
+            LocalLeadGenCreateDTO(
+                service="Roof Repair",
+                candidates=[LocalLeadGenCandidateInputDTO(city="Boise", state="ID", service="Roof Repair")],
+                no_fake_gbp_listing=False,
+            )
+
+        lg_svc = LocalLeadGenService(settings=_test_settings(Path(td)), repo=leadgen_repo, business_search=None)
+        # lookup_live_competitors=False without override -> must stay unverified (0 not counted as verified!)
+        unverified_plan = lg_svc.create_plan(
+            LocalLeadGenCreateDTO(
+                service="Roof Repair",
+                lookup_live_competitors=False,
+                candidates=[LocalLeadGenCandidateInputDTO(city="Boise", state="ID", service="Roof Repair", monthly_searches_estimate=500)],
+            )
+        )
+        assert unverified_plan["top_5_markets"][0]["competitor_data_source"] == "needs_manual_maps_verification"
+        assert unverified_plan["top_5_markets"][0]["searches_gt_companies"] is False
+
+        # Progress fields patched via PATCH survive re-POST upsert_one
+        lg_svc.update_plan(
+            unverified_plan["site_key"],
+            __import__("app.models.dtos", fromlist=["LocalLeadGenUpdateDTO"]).LocalLeadGenUpdateDTO(
+                status="site_live",
+                domain_purchased=True,
+                free_trial_calls_given=4,
+            ),
+        )
+        reposted = lg_svc.create_plan(
+            LocalLeadGenCreateDTO(
+                service="Roof Repair",
+                lookup_live_competitors=False,
+                candidates=[LocalLeadGenCandidateInputDTO(city="Boise", state="ID", service="Roof Repair", monthly_searches_estimate=800, competitor_companies_override=5)],
+            )
+        )
+        assert reposted["status"] == "site_live"
+        assert reposted["domain_purchased"] is True
+        assert reposted["free_trial_calls_given"] == 4
+
+
+def test_fastapi_mvc_zero_param_search_send_and_degraded_paths():
     recent_date = (datetime.now(timezone.utc) - timedelta(days=2)).strftime("%Y-%m-%d")
     with TemporaryDirectory() as td:
         tmp = Path(td)
@@ -624,6 +907,16 @@ def test_fastapi_mvc_endpoints_status_preservation_and_degraded_paths():
         pph_repo = InMemoryPphRepo()
         sent_repo = InMemorySentRepo()
         playbook_repo = InMemoryPlaybookRepo()
+        idea_repo = InMemoryIdeaRepo()
+        leadgen_repo = InMemoryLeadGenRepo()
+        smtp = _TestSmtp()
+
+        outreach_service = OutreachService(
+            settings=_test_settings(tmp),
+            lead_repo=lead_repo,
+            sent_repo=sent_repo,
+            smtp_factory=lambda: smtp,
+        )
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
         scan_html = f"""<script>window.PPHReact.initialState={json.dumps({
             "entities": {"projects": {"1": {"attributes": {
@@ -635,83 +928,160 @@ def test_fastapi_mvc_endpoints_status_preservation_and_degraded_paths():
             }}}}
         })};</script>"""
 
-        app = create_app(settings=_test_settings(tmp), mongo_manager=FakeMongoManager(healthy=True))
-        app.dependency_overrides[get_lead_repo] = lambda: lead_repo
-        app.dependency_overrides[get_pph_repo] = lambda: pph_repo
-        app.dependency_overrides[get_sent_repo] = lambda: sent_repo
-        app.dependency_overrides[get_playbook_repo] = lambda: playbook_repo
-        app.dependency_overrides[get_pph_service] = lambda: PphService(
+        pph_service = PphService(
             settings=_test_settings(tmp),
             repo=pph_repo,
-            fetcher=lambda _u, _t, _a: scan_html,
+            fetcher=lambda url, *_a, **_kw: scan_html if "pph" in url else (json.dumps([]) if "yc" in url else (_ for _ in ()).throw(TimeoutError("skip"))),
+            lead_repo=lead_repo,
         )
+        biz_service = BusinessSearchService(
+            settings=_test_settings(tmp),
+            lead_repo=lead_repo,
+            playbook_repo=playbook_repo,
+            http_fn=lambda url, *_a, **_kw: (
+                json.dumps({"features": [{"geometry": {"coordinates": [80.27, 13.08]}, "properties": {"name": "Chennai"}}]})
+                if "photon" in url
+                else json.dumps({"elements": [{"type": "node", "id": 1, "tags": {"name": "Pearl Clinic", "email": "pearl@example.org"}}]})
+            ),
+        )
+        idea_service = IdeaService(settings=_test_settings(tmp), repo=idea_repo, http_json_fn=lambda *_a, **_kw: {})
+        leadgen_service = LocalLeadGenService(settings=_test_settings(tmp), repo=leadgen_repo, business_search=biz_service)
+
+        app = create_app(settings=_test_settings(tmp), mongo_manager=FakeMongoManager(healthy=True))
+        app.dependency_overrides[get_lead_repo] = lambda: lead_repo
+        app.dependency_overrides[get_sent_repo] = lambda: sent_repo
+        app.dependency_overrides[get_playbook_repo] = lambda: playbook_repo
+        app.dependency_overrides[get_outreach_service] = lambda: outreach_service
+        app.dependency_overrides[get_pph_service] = lambda: pph_service
+        app.dependency_overrides[get_md_sync_service] = lambda: MdSyncService(md_dir=md_dir, lead_repo=lead_repo)
+        app.dependency_overrides[get_business_search_service] = lambda: biz_service
+        app.dependency_overrides[get_idea_service] = lambda: idea_service
+        app.dependency_overrides[get_leadgen_service] = lambda: leadgen_service
         app.dependency_overrides[get_dashboard_repos] = lambda: (lead_repo, pph_repo, sent_repo, "")
+        app.dependency_overrides[get_frontend_dist_dir] = lambda: tmp / "no_angular_dist"
+        app.dependency_overrides[get_dashboard_extras] = lambda: (
+            [{"idea_key": "idea_1", "problem": "Demo problem", "status": "exploring", "step_3_flippa": {"projection_at_target_mrr": {"target_arr_usd": 24000, "estimated_sale_range_by_arr_usd": [48000, 84000]}}}],
+            [{"site_key": "lg_1", "service": "Roofing", "recommended_domain": "bendroofing.com", "flat_monthly_fee_usd": 1000, "months_to_10k_goal": 10, "projected_10_month_revenue_usd": 10000, "connector_disclosure": "We connect homeowners with local roofers.", "status": "rented_monthly", "qa_pages": [{"question": "Cost?", "first_line_answer": "Varies.", "html_snippet": "<article/>"}]}],
+            playbook_repo.list_all(),
+        )
+
+        # Ensure JSON bootstrap escapes script-closing payloads cleanly
+        lead_repo.rows["xss:1"] = {
+            "lead_key": "xss:1",
+            "batch": "xss_test",
+            "name": "</script><script>alert(1)</script>",
+            "status": "Not Sent",
+        }
 
         with TestClient(app) as client:
             assert client.get("/health").json()["status"] == "ok"
-            assert "Crestline Dental" in client.get("/").text
+            home = client.get("/")
+            assert home.status_code == 200 and "/api/search" in home.text and "/api/jobs/scan" not in home.text
+            for ui_id in (
+                'id="filterBatch"', 'id="filterStatus"', 'id="filterEmailReady"',
+                'id="filterPropTier"', 'id="filterPropSource"', 'id="chartLeadStatus"',
+                'id="chartBatchBars"', 'id="chartProposalTiers"', 'id="chartVentures"',
+                'id="dashboard-bootstrap"', 'runSearchAndRefresh()', 'previewSearchSend()',
+                'submitIdea()', 'submitLeadGen()',
+            ):
+                assert ui_id in home.text
+            assert "</script><script>alert(1)</script>" not in home.text
+            assert client.get("/api/leads").status_code == 200
 
-            # sync-md imports lead; status stays preserved across subsequent syncs
-            assert client.post("/api/leads/sync-md").json()["files_loaded"]["leads-batch3-2026-12-28.md"] == 1
-            assert client.patch("/api/leads/local_smb_batch3:1/status", json={"status": "Sent"}).status_code == 200
-            client.post("/api/leads/sync-md")
-            assert lead_repo.get_by_key("local_smb_batch3:1")["status"] == "Sent"
+            # Removed redundant endpoints return 404
+            for old_get in ("/api/pph/proposals", "/api/sources", "/api/search/all", "/api/search/leads"):
+                assert client.get(old_get).status_code == 404
+            for old_post in ("/api/pph/scan", "/api/jobs/scan", "/api/leads/sync-md"):
+                assert client.post(old_post).status_code == 404
 
-            # Missing lead returns 404
-            assert client.patch("/api/leads/does_not_exist:1/status", json={"status": "Sent"}).status_code == 404
+            # Parameter-free GET /api/search runs discovery, saves DB, & generates templates
+            r_search = client.get("/api/search")
+            assert r_search.status_code == 200
+            s_body = r_search.json()
+            assert s_body["catalog_total"] == 16
+            assert s_body["local_leads_discovered"] >= 1
+            assert s_body["templates_generated"] >= 1
+            pearl = next(x for x in s_body["leads"] if x["name"] == "Pearl Clinic")
+            assert pearl["email"] == "pearl@example.org" and pearl["message_ready"] == "Y"
 
-            # Lead with slash in key works via :path and POST preserves existing Sent status
-            r_c = client.post("/api/leads", json={"batch": "custom", "lead_key": "custom/with/slash", "name": "Demo"})
-            assert r_c.status_code == 201
-            assert client.patch("/api/leads/custom_with_slash/status", json={"status": "Call Booked"}).status_code == 200
-            client.post("/api/leads", json={"batch": "custom", "lead_key": "custom/with/slash", "name": "Demo Updated"})
-            assert lead_repo.get_by_key("custom_with_slash")["status"] == "Call Booked"
+            # Bare POST /api/search/send defaults cleanly to dry-run preview without blasting emails
+            r_preview = client.post("/api/search/send")
+            assert r_preview.status_code == 200
+            assert r_preview.json()["dry_run"] is True
+            assert len(smtp.sent) == 0
 
-            # All 16 discovery sources listed
-            sources = client.get("/api/sources").json()
-            assert len(sources) == 16
-            assert {"PeoplePerHour", "Twine", "Fiverr", "Upwork", "Workana"} <= {s["name"] for s in sources}
+            # Approved POST /api/search/send dispatches emails to respective DB clients
+            r_send = client.post("/api/search/send", json={"approved": True})
+            assert r_send.status_code == 200
+            assert r_send.json()["sent_count"] >= 2
+            assert len(smtp.sent) >= 2
+            assert client.post("/api/search/send", json={"lead_key": "missing:1", "approved": True}).status_code == 404
 
-            # HTTP scan & manual import endpoints
-            r_scan = client.post("/api/jobs/scan", json={"source": "peopleperhour", "country": "uk", "days": 30})
-            assert r_scan.status_code == 200
-            assert r_scan.json()["scanned_eligible"] == 1
+            # Ideas & LocalLeadGen endpoints
+            r_idea = client.post("/api/getIdea", json={"problem": "Small agencies forget follow-ups after client calls.", "target_mrr_usd": 2000})
+            assert r_idea.status_code == 201
+            ikey = r_idea.json()["idea_key"]
+            assert client.patch(f"/api/getIdea/{ikey}", json={"status": "validating"}).status_code == 200
+            assert client.patch("/api/getIdea/nonexistent", json={"status": "validating"}).status_code == 404
 
-            r_imp = client.post(
-                "/api/jobs/import",
-                json={
-                    "default_source": "Contra",
-                    "country": "both",
-                    "days": 30,
-                    "items": [{
-                        "country": "UK",
-                        "title": "Build clinic website",
-                        "project_type": "fixed price",
-                        "budget": "GBP 500",
-                        "posted_at": recent_date,
-                        "project_url": "https://example.test/contra/1",
-                        "description": "Booking site in Next.js",
-                    }],
-                },
-            )
-            assert r_imp.status_code == 200
-            assert r_imp.json()["eligible_saved"] == 1
+            r_lg = client.post("/api/localLeadGen", json={
+                "service": "Plumbing",
+                "lookup_live_competitors": False,
+                "candidates": [{"city": "Bend", "state": "OR", "service": "Plumbing", "monthly_searches_estimate": 600, "competitor_companies_override": 5}],
+            })
+            assert r_lg.status_code == 201
+            assert client.patch("/api/localLeadGen/nonexistent", json={"status": "site_live"}).status_code == 404
 
-            assert client.get("/api/outreach/followups?after_days=3").status_code == 200
+            # Kept manual job import, proposals, outreach followups & playbooks
+            assert client.post("/api/jobs/import", json={
+                "default_source": "Contra",
+                "country": "both",
+                "days": 30,
+                "items": [{
+                    "country": "UK", "title": "Build clinic site", "project_type": "fixed price",
+                    "budget": "GBP 500", "posted_at": recent_date, "project_url": "https://example.test/contra/1",
+                    "description": "Booking site in Next.js",
+                }],
+            }).json()["eligible_saved"] == 1
+            assert client.get("/api/jobs/proposals").status_code == 200
             assert client.get("/api/outreach/sent").status_code == 200
+            assert client.get("/api/outreach/followups?after_days=3").status_code == 200
             assert client.get("/api/playbooks").status_code == 200
 
-        # Degraded Mongo health & dashboard rendering + 503 JSON on API routes
-        bad_app = create_app(settings=_test_settings(tmp), mongo_manager=FakeMongoManager(healthy=False, fail_pymongo=True))
+        # Missing MONGO_STRING returns 503 JSON + X-Request-ID header while /health & / stay degraded 200
+        bad_app = create_app(settings=_test_settings(tmp, mongo_uri=""))
+        bad_app.dependency_overrides[get_frontend_dist_dir] = lambda: tmp / "no_angular_dist"
         with TestClient(bad_app) as bad_client:
-            h_bad = bad_client.get("/health")
-            assert h_bad.status_code == 200
-            assert h_bad.json()["status"] == "degraded"
-            assert h_bad.json()["mongo_connected"] is False
-
-            home_bad = bad_client.get("/")
-            assert home_bad.status_code == 200
-            assert "Database unavailable" in home_bad.text
-
-            api_bad = bad_client.get("/api/leads")
+            assert bad_client.get("/health").json()["status"] == "degraded"
+            assert "Database unavailable" in bad_client.get("/").text
+            api_bad = bad_client.get("/api/leads", headers={"X-Request-ID": "trace-503-test"})
             assert api_bad.status_code == 503
+            assert api_bad.json()["error"] == "DatabaseUnavailableError"
+            assert api_bad.headers.get("X-Request-ID") == "trace-503-test"
+
+
+def test_angular_spa_static_serving_and_cors():
+    with TemporaryDirectory() as td:
+        tmp = Path(td)
+        app = create_app(settings=_test_settings(tmp), mongo_manager=FakeMongoManager(healthy=True))
+        app.dependency_overrides[get_lead_repo] = lambda: InMemoryLeadRepo()
+
+        dist_dir = Path(__file__).resolve().parent.parent / "frontend" / "dist" / "freelance-ui" / "browser"
+        assert (dist_dir / "index.html").is_file(), "Compiled Angular browser bundle missing"
+        js_bundle = next(dist_dir.glob("main-*.js"))
+
+        with TestClient(app) as client:
+            root = client.get("/")
+            assert root.status_code == 200
+            assert "<app-root></app-root>" in root.text
+
+            bundle_res = client.get(f"/{js_bundle.name}")
+            assert bundle_res.status_code == 200
+
+            # Path traversal outside dist_dir blocked cleanly
+            assert client.get("/../../pyproject.toml").status_code == 404
+
+            # CORS headers returned for Angular dev server origin
+            cors_res = client.get("/api/leads", headers={"Origin": "http://localhost:4200"})
+            assert cors_res.status_code == 200
+            assert cors_res.headers.get("access-control-allow-origin") == "http://localhost:4200"

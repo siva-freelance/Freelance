@@ -3,8 +3,13 @@
 import threading
 from pymongo import MongoClient
 from pymongo.database import Database
+from pymongo.errors import PyMongoError
 
 from app.config.settings import Settings
+
+
+class DatabaseUnavailableError(PyMongoError):
+    """Raised when MongoDB connection configuration is absent or unreachable."""
 
 
 class MongoManager:
@@ -18,7 +23,7 @@ class MongoManager:
     def connect(self) -> Database:
         """Open the MongoClient thread-safely if needed and return the configured database."""
         if not self._settings.mongo_uri:
-            raise ValueError("MONGO_STRING is missing in .env; cannot connect to MongoDB.")
+            raise DatabaseUnavailableError("MONGO_STRING is missing in .env; cannot connect to MongoDB.")
         if self._client is None:
             with self._lock:
                 if self._client is None:
@@ -38,9 +43,15 @@ class MongoManager:
         db["pph_projects"].create_index([("source", 1), ("country", 1)])
         db["pph_proposals"].create_index("project_url", unique=True)
         db["pph_proposals"].create_index([("source", 1), ("tier", 1), ("score", -1)])
+        db["pph_proposals"].create_index([("score", -1), ("title", 1)])
         db["sent_mail"].create_index("message_id", unique=True)
         db["sent_mail"].create_index("replied_at")
+        db["sent_mail"].create_index([("sent_at", -1)])
         db["playbooks"].create_index("playbook_key", unique=True)
+        db["ideas"].create_index("idea_key", unique=True)
+        db["ideas"].create_index([("status", 1), ("updated_at", -1)])
+        db["local_leadgen_sites"].create_index("site_key", unique=True)
+        db["local_leadgen_sites"].create_index([("status", 1), ("updated_at", -1)])
 
     def ping(self) -> bool:
         """Verify MongoDB server reachability within the configured selection timeout."""

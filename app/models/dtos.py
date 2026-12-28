@@ -1,8 +1,10 @@
 """Strict Data Transfer Objects (DTOs) with normalization, URL safety, and domain validation."""
 
+import ipaddress
+import re
 from typing import Any, Literal, Optional
 from urllib.parse import urlparse
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 
 def normalize_country_value(value: str | None) -> str:
@@ -37,11 +39,23 @@ def normalize_project_type_value(value: str | None) -> str:
 
 
 def is_safe_http_url(url: str | None) -> bool:
-    """Return True only for absolute http:// or https:// URLs with a valid host."""
-    if not isinstance(url, str) or not url.strip():
+    """Return True only for external http:// or https:// URLs without loopback/private IP literals or CRLF."""
+    if not isinstance(url, str):
         return False
-    parsed = urlparse(url.strip())
-    return parsed.scheme.lower() in {"http", "https"} and bool(parsed.netloc)
+    cleaned = url.strip()
+    if not cleaned or "\r" in cleaned or "\n" in cleaned:
+        return False
+    parsed = urlparse(cleaned)
+    if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+        return False
+    host = (parsed.hostname or "").strip().lower()
+    if not host or host in {"localhost", "localhost.localdomain"} or host.endswith(".local"):
+        return False
+    try:
+        ip = ipaddress.ip_address(host)
+    except ValueError:
+        return True
+    return bool(ip.is_global) and not ip.is_multicast
 
 
 def _reject_crlf(value: str, field_name: str) -> str:
@@ -83,7 +97,7 @@ class LeadCreateDTO(StrictDTO):
     @classmethod
     def _validate_website_url(cls, value: str) -> str:
         if value and not is_safe_http_url(value):
-            raise ValueError("website_or_link must be an http:// or https:// URL")
+            raise ValueError("website_or_link must be a public http:// or https:// URL")
         return value
 
     @field_validator("email")
@@ -120,6 +134,7 @@ class LeadResponseDTO(StrictDTO):
     channel: str = ""
     email: str = ""
     email_status: str = ""
+    phone_or_social: str = ""
     website_or_link: str = ""
     problems: list[str] = Field(default_factory=list)
     message_ready: str = "N"
@@ -135,7 +150,7 @@ class LeadResponseDTO(StrictDTO):
 
 
 class ProjectListingDTO(StrictDTO):
-    """Canonical normalized freelance listing DTO used across PeoplePerHour, Twine, and manual intake."""
+    """Canonical normalized freelance listing DTO used across PeoplePerHour, Twine, WWR, and manual intake."""
 
     source: str = Field(default="PeoplePerHour", min_length=1)
     country: str = Field(default="")
@@ -173,7 +188,7 @@ class ProjectListingDTO(StrictDTO):
     @classmethod
     def _validate_http_url(cls, value: str) -> str:
         if not is_safe_http_url(value):
-            raise ValueError("project_url must be a valid http:// or https:// URL")
+            raise ValueError("project_url must be a valid public http:// or https:// URL")
         return value
 
 
@@ -194,16 +209,26 @@ class ManualProjectItemDTO(StrictDTO):
     description: str = Field(default="")
     status: str = Field(default="open")
 
+    @field_validator("country", mode="before")
+    @classmethod
+    def _clean_country(cls, v: object) -> str:
+        return normalize_country_value(str(v) if v is not None else "")
+
+    @field_validator("project_type", mode="before")
+    @classmethod
+    def _clean_project_type(cls, v: object) -> str:
+        return normalize_project_type_value(str(v) if v is not None else "")
+
     @field_validator("project_url")
     @classmethod
-    def _require_http_url(cls, value: str) -> str:
+    def _validate_http_url(cls, value: str) -> str:
         if not is_safe_http_url(value):
-            raise ValueError("project_url must be a valid http:// or https:// URL")
+            raise ValueError("project_url must be a valid public http:// or https:// URL")
         return value
 
     def to_listing_dto(self, default_source: str) -> ProjectListingDTO:
         return ProjectListingDTO(
-            source=self.source or default_source,
+            source=(self.source or default_source).strip(),
             country=self.country,
             city=self.city,
             title=self.title,
@@ -241,38 +266,6 @@ class ManualProjectsImportResponseDTO(StrictDTO):
     rejected_reasons: list[dict[str, str]] = Field(default_factory=list)
 
 
-class JobScanRequestDTO(StrictDTO):
-    """Request parameters for scanning public freelance boards into MongoDB."""
-
-    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
-
-    source: Literal["all", "peopleperhour", "twine"] = "all"
-    country: Literal["uk", "us", "both"] = "both"
-    days: int = Field(default=30, ge=1, le=365)
-    signature: Optional[str] = None
-
-
-class SourceStatusDTO(StrictDTO):
-    """Per-source outcome within a multi-source job scan."""
-
-    source: str
-    status: Literal["ok", "error"]
-    eligible_count: int = 0
-    error: str = ""
-
-
-class JobScanResponseDTO(StrictDTO):
-    """Result summary after scanning sources and drafting proposals in MongoDB."""
-
-    scanned_eligible: int
-    uk_count: int
-    us_count: int
-    proposals_high: int
-    proposals_medium: int
-    proposals_skipped: int
-    sources: list[SourceStatusDTO] = Field(default_factory=list)
-
-
 class JobProposalDTO(StrictDTO):
     """Serialized freelance project and drafted proposal DTO."""
 
@@ -293,12 +286,206 @@ class JobProposalDTO(StrictDTO):
 
 
 class SourceCatalogItemDTO(StrictDTO):
-    """Platform catalog entry describing automatic vs manual discovery sources."""
+    """Platform catalog entry describing discovery mode and URL across SOURCE_CATALOG."""
 
     name: str
     url: str
     mode: str
     note: str = ""
+
+
+class SourceCatalogStatusDTO(StrictDTO):
+    """Per-source outcome across all 16 SOURCE_CATALOG discovery websites."""
+
+    source: str
+    url: str
+    mode: str
+    status: Literal["ok", "auth_required", "blocked", "manual_only", "error"]
+    eligible_count: int = 0
+    note: str = ""
+    error: str = ""
+
+
+class UnifiedSearchResponseDTO(StrictDTO):
+    """Parameter-free GET /api/search response: discovers leads, saves to DB, and drafts template emails."""
+
+    catalog_total: int = 16
+    proposals_saved: int = 0
+    proposals_high: int = 0
+    proposals_medium: int = 0
+    proposals_skipped: int = 0
+    manual_files_loaded: dict[str, int] = Field(default_factory=dict)
+    local_leads_discovered: int = 0
+    total_leads_saved: int = 0
+    templates_generated: int = 0
+    emailable_ready_count: int = 0
+    sources: list[SourceCatalogStatusDTO] = Field(default_factory=list)
+    agent_summary: dict[str, Any] = Field(default_factory=dict)
+    leads: list[LeadResponseDTO] = Field(default_factory=list)
+    proposals: list[JobProposalDTO] = Field(default_factory=list)
+    warnings: list[str] = Field(default_factory=list)
+
+
+class SearchSendRequestDTO(StrictDTO):
+    """Request DTO for POST /api/search/send to email respective DB clients safely."""
+
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    lead_key: Optional[str] = None
+    batch: Optional[str] = None
+    limit: int = Field(default=10, ge=1, le=50)
+    signature: Optional[str] = None
+    approved: bool = Field(
+        default=False,
+        description="Defaults to false (safe dry-run preview). Set true to actually dispatch Gmail emails.",
+    )
+
+
+class IdeaCreateDTO(StrictDTO):
+    """Request DTO for POST /api/getIdea following the 5-step problem-first flow."""
+
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    problem: str = Field(..., min_length=5, max_length=500, description="Step 1: Problem you can't stop thinking about.")
+    category: str = Field(default="SaaS", max_length=80)
+    target_audience: str = Field(default="", max_length=200)
+    skills: list[str] = Field(default_factory=list, max_length=20)
+    budget_usd: int = Field(default=500, ge=0, le=500000)
+    target_mrr_usd: int = Field(default=2000, ge=100, le=1000000)
+    fetch_live_trustmrr: bool = True
+    notes: str = Field(default="", max_length=1000)
+
+
+class IdeaStatusUpdateDTO(StrictDTO):
+    """Request DTO to pick/validate/advance an idea in MongoDB."""
+
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    status: Literal["exploring", "validating", "building", "dropped"]
+    chosen_angle: Optional[str] = Field(default=None, max_length=300)
+    validation_notes: Optional[str] = Field(default=None, max_length=1000)
+
+
+class IdeaResponseDTO(StrictDTO):
+    """5-step startup idea research & validation dossier stored in MongoDB."""
+
+    idea_key: str
+    problem: str
+    category: str = "SaaS"
+    target_audience: str = ""
+    skills: list[str] = Field(default_factory=list)
+    budget_usd: int = 500
+    target_mrr_usd: int = 2000
+    step_1_problem_brief: dict[str, Any] = Field(default_factory=dict)
+    step_2_trustmrr: dict[str, Any] = Field(default_factory=dict)
+    step_3_flippa: dict[str, Any] = Field(default_factory=dict)
+    step_4_ideabrowser: dict[str, Any] = Field(default_factory=dict)
+    step_5_validation: dict[str, Any] = Field(default_factory=dict)
+    status: Literal["exploring", "validating", "building", "dropped"] = "exploring"
+    chosen_angle: str = ""
+    validation_notes: str = ""
+    created_at: str = ""
+    updated_at: str = ""
+
+
+class LocalLeadGenCandidateInputDTO(StrictDTO):
+    """Single US town + service niche candidate evaluated in Step 1 of localLeadGen."""
+
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    city: str = Field(..., min_length=2, max_length=80)
+    state: str = Field(..., min_length=2, max_length=40)
+    service: str = Field(..., min_length=2, max_length=80)
+    monthly_searches_estimate: int = Field(default=0, ge=0, le=500000)
+    competitor_companies_override: Optional[int] = Field(default=None, ge=0, le=10000)
+
+
+class LocalLeadGenCreateDTO(StrictDTO):
+    """Request DTO for POST /api/localLeadGen covering all 6 rank-and-rent steps."""
+
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    service: str = Field(..., min_length=2, max_length=80)
+    candidates: list[LocalLeadGenCandidateInputDTO] = Field(..., min_length=1, max_length=20)
+    questions: list[str] = Field(default_factory=list, max_length=20)
+    twilio_phone_number: str = Field(default="", max_length=40)
+    forward_to_phone: str = Field(default="", max_length=40)
+    flat_monthly_fee_usd: int = Field(default=1000, ge=100, le=50000)
+    connector_disclosure: str = Field(
+        default="Disclosure: This independent site connects homeowners and local customers with licensed local service companies.",
+        min_length=15,
+        max_length=400,
+    )
+    no_fake_gbp_listing: Literal[True] = True
+    lookup_live_competitors: bool = True
+
+    @field_validator("connector_disclosure")
+    @classmethod
+    def _validate_disclosure_language(cls, value: str) -> str:
+        lower = value.lower()
+        if not any(word in lower for word in ("connect", "match", "referral", "independent", "network")):
+            raise ValueError("connector_disclosure must explicitly state that you connect customers with local companies.")
+        return value
+
+    @field_validator("twilio_phone_number", "forward_to_phone")
+    @classmethod
+    def _validate_phone_no_crlf(cls, value: str) -> str:
+        cleaned = _reject_crlf(value, "phone")
+        if cleaned and not re.fullmatch(r"[+0-9()\-\s]{6,25}", cleaned):
+            raise ValueError("Phone number must contain valid phone digits and punctuation.")
+        return cleaned
+
+
+class LocalLeadGenUpdateDTO(StrictDTO):
+    """Request DTO for PATCH /api/localLeadGen/{site_key} workflow progress."""
+
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    status: Optional[
+        Literal["researching", "domain_bought", "site_live", "gsc_submitted", "first_calls_free", "rented_monthly"]
+    ] = None
+    domain_purchased: Optional[bool] = None
+    google_search_console_submitted: Optional[bool] = None
+    free_trial_calls_given: Optional[int] = Field(default=None, ge=0, le=1000)
+    partner_company_name: Optional[str] = Field(default=None, max_length=150)
+    partner_company_email: Optional[str] = Field(default=None, max_length=150)
+    notes: Optional[str] = Field(default=None, max_length=1000)
+
+    @model_validator(mode="after")
+    def _check_email(self) -> "LocalLeadGenUpdateDTO":
+        if self.partner_company_email:
+            _reject_crlf(self.partner_company_email, "partner_company_email")
+        return self
+
+
+class LocalLeadGenResponseDTO(StrictDTO):
+    """6-step local lead-gen rank-and-rent site plan & revenue tracker persisted in MongoDB."""
+
+    site_key: str
+    service: str
+    recommended_domain: str
+    estimated_domain_cost_yearly_usd: float = 11.0
+    estimated_twilio_monthly_usd: float = 1.0
+    top_5_markets: list[dict[str, Any]] = Field(default_factory=list)
+    qa_pages: list[dict[str, Any]] = Field(default_factory=list)
+    twilio_phone_number: str = ""
+    forward_to_phone: str = ""
+    connector_disclosure: str
+    no_fake_gbp_listing: bool = True
+    google_search_console_checklist: list[str] = Field(default_factory=list)
+    google_search_console_submitted: bool = False
+    domain_purchased: bool = False
+    free_trial_calls_given: int = 0
+    flat_monthly_fee_usd: int = 1000
+    months_to_10k_goal: int = 10
+    projected_10_month_revenue_usd: int = 10000
+    partner_pitch_template: str = ""
+    partner_company_name: str = ""
+    partner_company_email: str = ""
+    status: str = "researching"
+    notes: str = ""
+    created_at: str = ""
+    updated_at: str = ""
 
 
 class SendBatchRequestDTO(StrictDTO):
@@ -310,6 +497,17 @@ class SendBatchRequestDTO(StrictDTO):
     limit: int = Field(default=10, ge=1, le=50)
     signature: Optional[str] = None
     dry_run: bool = Field(default=True, description="Defaults to true so emails are previewed safely before sending.")
+    approved: bool = Field(default=False, description="Must be true to dispatch email after reviewing the dry run.")
+
+
+class SendApprovedRequestDTO(StrictDTO):
+    """Explicit approval to send one previously reviewed lead email."""
+
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    lead_key: str = Field(..., min_length=1)
+    approved: Literal[True]
+    signature: Optional[str] = None
 
 
 class SendBatchItemDTO(StrictDTO):
@@ -397,13 +595,6 @@ class PlaybookDTO(StrictDTO):
     sheet: str = ""
     rows: list[list[Any]] = Field(default_factory=list)
     imported_at: str = ""
-
-
-class MdSyncResponseDTO(StrictDTO):
-    """Result of syncing Markdown lead files directly into MongoDB (without CSV)."""
-
-    files_loaded: dict[str, int]
-    total_upserted_or_matched: int
 
 
 class HealthResponseDTO(StrictDTO):

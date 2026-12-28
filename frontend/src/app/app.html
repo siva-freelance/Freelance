@@ -1,0 +1,570 @@
+<div class="container">
+  <header>
+    <div>
+      <h1>Freelance Outreach &amp; Lead Engine (Angular)</h1>
+      <div class="sub">
+        @if (health(); as h) {
+          <span>v{{ h.version }} · MongoDB {{ h.mongo_connected ? 'Connected' : 'Degraded' }} · </span>
+        } @else {
+          <span>Connecting to FastAPI backend · </span>
+        }
+        <a href="/docs" target="_blank" rel="noopener noreferrer">OpenAPI Docs</a>
+      </div>
+    </div>
+    <div class="toolbar">
+      <button class="primary" [disabled]="loading()" (click)="runUnifiedSearch()">
+        {{ loading() ? 'Working...' : 'Search Leads & Generate Emails' }}
+      </button>
+      <button class="warn" (click)="previewSearchSend()">Preview Ready Emails</button>
+      <button (click)="checkReplies()">Check Gmail Replies</button>
+      <button (click)="loadFollowups()">Due Follow-ups</button>
+      <button (click)="refreshDashboard()">Refresh Data</button>
+    </div>
+  </header>
+
+  @if (health()?.mongo_connected === false) {
+    <div class="banner-err">
+      <strong>MongoDB Degraded ({{ health()?.error || 'Unavailable' }})</strong> — Start Atlas / check `.env` for live persistence.
+    </div>
+  }
+
+  <!-- KPI STRIP -->
+  <div class="grid-kpi">
+    <div class="card">
+      <div class="metric-label">Total Leads in DB</div>
+      <div class="metric-value">{{ leads().length }}</div>
+      <div class="metric-sub">Showing {{ filteredLeads().length }} filtered</div>
+    </div>
+    <div class="card">
+      <div class="metric-label">Emailable &amp; Ready</div>
+      <div class="metric-value">{{ emailableReadyCount() }}</div>
+      <div class="metric-sub">Valid email + drafted template</div>
+    </div>
+    <div class="card">
+      <div class="metric-label">Emails Sent / Replies</div>
+      <div class="metric-value">{{ sentMail().summary.total }} / {{ sentMail().summary.replied }}</div>
+      <div class="metric-sub">Awaiting reply: {{ sentMail().summary.awaiting }}</div>
+    </div>
+    <div class="card">
+      <div class="metric-label">Actionable Job Drafts</div>
+      <div class="metric-value">{{ actionableProposalsCount() }}</div>
+      <div class="metric-sub">16-source catalog integrated</div>
+    </div>
+    <div class="card">
+      <div class="metric-label">Ideas / Local LeadGen</div>
+      <div class="metric-value">{{ ideas().length }} / {{ leadgenSites().length }}</div>
+      <div class="metric-sub">${{ rentedMonthlyUsd().toLocaleString() }}/mo rented</div>
+    </div>
+  </div>
+
+  <!-- INTERACTIVE FILTER DROPDOWNS -->
+  <div class="card filter-bar">
+    <div class="field">
+      <label for="fBatch">Lead Batch Dropdown</label>
+      <select id="fBatch" [ngModel]="filterBatch()" (ngModelChange)="filterBatch.set($event)">
+        <option value="">All Batches ({{ leads().length }})</option>
+        @for (opt of batchOptions(); track opt.batch) {
+          <option [value]="opt.batch">{{ opt.batch }} ({{ opt.count }})</option>
+        }
+      </select>
+    </div>
+    <div class="field">
+      <label for="fStatus">Lead Status Dropdown</label>
+      <select id="fStatus" [ngModel]="filterStatus()" (ngModelChange)="filterStatus.set($event)">
+        <option value="">All Statuses</option>
+        <option value="Not Sent">Not Sent</option>
+        <option value="Sending">Sending</option>
+        <option value="Sent">Sent</option>
+        <option value="Replied">Replied</option>
+        <option value="Call Booked">Call Booked</option>
+        <option value="Won">Won</option>
+        <option value="Skipped">Skipped</option>
+      </select>
+    </div>
+    <div class="field">
+      <label for="fEmail">Email Readiness Dropdown</label>
+      <select id="fEmail" [ngModel]="filterEmailReady()" (ngModelChange)="filterEmailReady.set($event)">
+        <option value="">All Leads</option>
+        <option value="ready">Valid Email + Template Ready</option>
+        <option value="has_email">Has Email Only</option>
+        <option value="no_email">No Email Yet</option>
+      </select>
+    </div>
+    <div class="field">
+      <label for="fTier">Proposal Tier Dropdown</label>
+      <select id="fTier" [ngModel]="filterPropTier()" (ngModelChange)="filterPropTier.set($event)">
+        <option value="">All Tiers</option>
+        <option value="high">HIGH</option>
+        <option value="medium">MEDIUM</option>
+        <option value="skip">SKIP</option>
+      </select>
+    </div>
+    <div class="field">
+      <label for="fSrc">Job Source Dropdown</label>
+      <select id="fSrc" [ngModel]="filterPropSource()" (ngModelChange)="filterPropSource.set($event)">
+        <option value="">All Sources ({{ proposals().length }})</option>
+        @for (src of proposalSourceOptions(); track src) {
+          <option [value]="src">{{ src }}</option>
+        }
+      </select>
+    </div>
+    <div class="field">
+      <label for="fCountry">Country Dropdown</label>
+      <select id="fCountry" [ngModel]="filterPropCountry()" (ngModelChange)="filterPropCountry.set($event)">
+        <option value="">All Countries</option>
+        <option value="United Kingdom">United Kingdom</option>
+        <option value="United States">United States</option>
+      </select>
+    </div>
+    <div class="field">
+      <label for="fQuery">Keyword Search</label>
+      <input
+        id="fQuery"
+        type="text"
+        placeholder="Business, city, skill..."
+        [ngModel]="filterKeyword()"
+        (ngModelChange)="filterKeyword.set($event)"
+      />
+    </div>
+    <div>
+      <button (click)="resetFilters()">Reset Filters</button>
+    </div>
+  </div>
+
+  <!-- LIVE SVG GRAPHS -->
+  <div class="grid-charts">
+    <div class="card">
+      <div class="chart-title">
+        <span>Lead Pipeline Breakdown</span>
+        <span class="pill pill-accent">{{ filteredLeads().length }} leads</span>
+      </div>
+      <app-bar-chart [rows]="statusChartRows()" />
+    </div>
+    <div class="card">
+      <div class="chart-title">
+        <span>Leads by Batch (Total vs Ready)</span>
+        <span class="pill pill-muted">Filtered live</span>
+      </div>
+      <app-bar-chart [rows]="batchChartRows()" />
+    </div>
+    <div class="card">
+      <div class="chart-title">
+        <span>Job Proposals by Tier</span>
+        <span class="pill pill-ok">{{ filteredProposals().length }} jobs</span>
+      </div>
+      <app-bar-chart [rows]="proposalChartRows()" />
+    </div>
+    <div class="card">
+      <div class="chart-title">
+        <span>Local LeadGen $10k Goal &amp; Ideas</span>
+        <span class="pill pill-warn">$1,000/mo x 10m</span>
+      </div>
+      <app-bar-chart [rows]="ventureChartRows()" />
+    </div>
+  </div>
+
+  <!-- LIVE API CONSOLE -->
+  @if (consoleOutput()) {
+    <div class="card" style="margin-bottom: 18px; border-color: var(--accent);">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:6px;">
+        <strong>Live API Response</strong>
+        <button class="sm" (click)="consoleOutput.set('')">Close</button>
+      </div>
+      <pre>{{ consoleOutput() }}</pre>
+    </div>
+  }
+
+  <!-- FEATURE TABS -->
+  <div class="tabs">
+    <button class="tab-btn" [class.active]="activeTab() === 'leads'" (click)="activeTab.set('leads')">
+      1. Leads &amp; Email Dispatch
+    </button>
+    <button class="tab-btn" [class.active]="activeTab() === 'jobs'" (click)="activeTab.set('jobs')">
+      2. Job Drafts &amp; 16 Sources
+    </button>
+    <button class="tab-btn" [class.active]="activeTab() === 'ideas'" (click)="activeTab.set('ideas')">
+      3. getIdea (5-Step Finder)
+    </button>
+    <button class="tab-btn" [class.active]="activeTab() === 'leadgen'" (click)="activeTab.set('leadgen')">
+      4. localLeadGen ($10k Sites)
+    </button>
+  </div>
+
+  <!-- TAB 1: LEADS & EMAILS -->
+  @if (activeTab() === 'leads') {
+    <div class="card" style="margin-bottom: 14px;">
+      <div class="actions">
+        <div style="min-width: 220px;">
+          <select [ngModel]="sendBatchName()" (ngModelChange)="sendBatchName.set($event)">
+            @if (batchOptions().length === 0) {
+              <option value="">No batches in DB</option>
+            }
+            @for (opt of batchOptions(); track opt.batch) {
+              <option [value]="opt.batch">{{ opt.batch }} ({{ opt.count }})</option>
+            }
+          </select>
+        </div>
+        <div style="width: 90px;">
+          <input type="number" min="1" max="50" [ngModel]="sendLimit()" (ngModelChange)="sendLimit.set(+$event || 10)" />
+        </div>
+        <button class="primary" [disabled]="!sendBatchName()" (click)="sendBatchAction(false)">Preview Batch Send</button>
+        <button class="ok" [disabled]="!sendBatchName()" (click)="sendBatchAction(true)">Confirm &amp; Send Approved</button>
+        <button class="warn" (click)="sendSearchApprovedAll()">Send Across Ready DB Leads</button>
+      </div>
+    </div>
+
+    <div class="card" style="overflow-x: auto;">
+      <table>
+        <thead>
+          <tr>
+            <th>Key</th>
+            <th>Business &amp; Link</th>
+            <th>Batch / City</th>
+            <th>Email</th>
+            <th>Status Control</th>
+            <th>Template &amp; Send</th>
+          </tr>
+        </thead>
+        <tbody>
+          @if (filteredLeads().length === 0) {
+            <tr>
+              <td colspan="6" class="empty-msg">No leads match current dropdown filters.</td>
+            </tr>
+          }
+          @for (lead of filteredLeads().slice(0, 150); track lead.lead_key) {
+            <tr>
+              <td><code>{{ lead.lead_key }}</code></td>
+              <td>
+                <strong>{{ lead.name }}</strong>
+                <div class="sub">{{ lead.category || lead.segment }}</div>
+                @if (api.isSafeHttpUrl(lead.website_or_link)) {
+                  <a [href]="lead.website_or_link" target="_blank" rel="noopener noreferrer">Open website</a>
+                }
+              </td>
+              <td>{{ lead.batch }} · {{ lead.location || 'N/A' }}</td>
+              <td>{{ lead.email || lead.phone_or_social || '—' }}</td>
+              <td>
+                <div class="inline-row">
+                  <select
+                    style="width: 120px; padding: 4px 6px; font-size: 0.78rem;"
+                    [ngModel]="pendingLeadStatus(lead)"
+                    (ngModelChange)="setPendingLeadStatus(lead.lead_key, $event)"
+                  >
+                    <option value="Not Sent">Not Sent</option>
+                    <option value="Sent">Sent</option>
+                    <option value="Replied">Replied</option>
+                    <option value="Call Booked">Call Booked</option>
+                    <option value="Won">Won</option>
+                    <option value="Skipped">Skipped</option>
+                  </select>
+                  <button class="sm" (click)="saveLeadStatus(lead)">Save</button>
+                </div>
+              </td>
+              <td>
+                @if (lead.email_body && lead.email_subject) {
+                  <button class="sm primary" (click)="selectedLeadModal.set(lead)">View Draft</button>
+                  <div class="sub" style="margin-top: 4px;">{{ lead.email_subject }}</div>
+                } @else {
+                  <span class="pill pill-muted">No Draft</span>
+                }
+              </td>
+            </tr>
+          }
+        </tbody>
+      </table>
+    </div>
+  }
+
+  <!-- TAB 2: JOB DRAFTS & 16 SOURCES -->
+  @if (activeTab() === 'jobs') {
+    <div class="grid-2" style="margin-bottom: 14px;">
+      <div class="card" style="overflow-x: auto;">
+        <h3 style="margin-top: 0;">16-Source SOURCE_CATALOG Matrix</h3>
+        <table>
+          <thead>
+            <tr>
+              <th>Platform</th>
+              <th>Status / Mode</th>
+              <th>Count / Note</th>
+            </tr>
+          </thead>
+          <tbody>
+            @for (src of sourceCatalog(); track src.source) {
+              <tr>
+                <td>
+                  @if (api.isSafeHttpUrl(src.url)) {
+                    <a [href]="src.url" target="_blank" rel="noopener noreferrer">{{ src.source }}</a>
+                  } @else {
+                    <span>{{ src.source }}</span>
+                  }
+                </td>
+                <td>
+                  <span
+                    class="pill"
+                    [class.pill-ok]="src.status === 'ok'"
+                    [class.pill-bad]="src.status === 'blocked' || src.status === 'error'"
+                    [class.pill-muted]="src.status !== 'ok' && src.status !== 'blocked' && src.status !== 'error'"
+                  >
+                    {{ src.status || src.mode }}
+                  </span>
+                </td>
+                <td class="sub">{{ src.eligible_count }} items · {{ src.note || src.error }}</td>
+              </tr>
+            }
+          </tbody>
+        </table>
+      </div>
+
+      <div class="card">
+        <h3 style="margin-top: 0;">Import Manual Project Brief (Zero CSV)</h3>
+        <div class="grid-2" style="gap: 8px;">
+          <select [ngModel]="impSource()" (ngModelChange)="impSource.set($event)">
+            <option value="Upwork">Upwork</option>
+            <option value="Fiverr">Fiverr</option>
+            <option value="Contra">Contra</option>
+            <option value="Guru">Guru</option>
+            <option value="Freelancer.com">Freelancer.com</option>
+          </select>
+          <select [ngModel]="impCountry()" (ngModelChange)="impCountry.set($event)">
+            <option value="uk">United Kingdom</option>
+            <option value="us">United States</option>
+          </select>
+          <input placeholder="Project title" [ngModel]="impTitle()" (ngModelChange)="impTitle.set($event)" />
+          <input placeholder="Budget (e.g. GBP 600)" [ngModel]="impBudget()" (ngModelChange)="impBudget.set($event)" />
+          <input placeholder="https://..." [ngModel]="impUrl()" (ngModelChange)="impUrl.set($event)" />
+          <input placeholder="YYYY-MM-DD" [ngModel]="impDate()" (ngModelChange)="impDate.set($event)" />
+        </div>
+        <textarea
+          style="margin-top: 8px;"
+          placeholder="Scope / requirements..."
+          [ngModel]="impDesc()"
+          (ngModelChange)="impDesc.set($event)"
+        ></textarea>
+        <div style="margin-top: 8px;">
+          <button class="primary inline-btn" (click)="submitManualImport()">Save Manual Job → MongoDB</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="grid-2">
+      @if (filteredProposals().length === 0) {
+        <div class="card empty-msg">No job proposals match current filters.</div>
+      }
+      @for (p of filteredProposals(); track p.project_url) {
+        <div class="card">
+          <div style="display:flex; justify-content:space-between; gap:8px; flex-wrap:wrap;">
+            <div>
+              <span
+                class="pill"
+                style="margin-right:6px;"
+                [class.pill-ok]="p.tier === 'high'"
+                [class.pill-warn]="p.tier === 'medium'"
+                [class.pill-bad]="p.tier === 'skip'"
+              >
+                {{ p.tier.toUpperCase() }} · {{ p.score }}
+              </span>
+              <span class="pill pill-muted" style="margin-right:6px;">{{ p.source }}</span>
+              <strong>{{ p.title }}</strong>
+            </div>
+            <div class="sub">
+              {{ p.budget || 'Budget N/A' }} · {{ p.country }}
+              @if (api.isSafeHttpUrl(p.project_url)) {
+                · <a [href]="p.project_url" target="_blank" rel="noopener noreferrer">Open Link</a>
+              }
+            </div>
+          </div>
+          <div class="sub" style="margin-top: 4px;">{{ p.reason }}</div>
+          @if (p.proposal_body) {
+            <pre>{{ p.proposal_body }}</pre>
+          }
+        </div>
+      }
+    </div>
+  }
+
+  <!-- TAB 3: getIdea -->
+  @if (activeTab() === 'ideas') {
+    <div class="grid-2">
+      <div class="card">
+        <h3 style="margin-top: 0;">Evaluate Problem (TrustMRR + Flippa + IdeaBrowser)</h3>
+        <div class="field">
+          <label for="iProb">Step 1: Problem You Keep Noticing</label>
+          <textarea
+            id="iProb"
+            placeholder="e.g. Dental clinics lose 30% of after-hours WhatsApp leads"
+            [ngModel]="ideaProblem()"
+            (ngModelChange)="ideaProblem.set($event)"
+          ></textarea>
+        </div>
+        <div class="grid-2" style="gap: 8px; margin-top: 8px;">
+          <div class="field">
+            <label for="iCat">Category</label>
+            <select id="iCat" [ngModel]="ideaCategory()" (ngModelChange)="ideaCategory.set($event)">
+              <option value="SaaS">SaaS</option>
+              <option value="AI Automation">AI Automation</option>
+              <option value="Micro-Tool">Micro-Tool</option>
+              <option value="Agency Productized">Agency Productized</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="iMrr">Target MRR (USD)</label>
+            <input id="iMrr" type="number" [ngModel]="ideaMrr()" (ngModelChange)="ideaMrr.set(+$event || 2000)" />
+          </div>
+        </div>
+        <div class="field" style="margin-top: 8px;">
+          <label for="iSkills">Skills (comma separated)</label>
+          <input id="iSkills" [ngModel]="ideaSkills()" (ngModelChange)="ideaSkills.set($event)" />
+        </div>
+        <div style="margin-top: 10px;">
+          <button class="primary inline-btn" (click)="submitIdea()">Run getIdea → MongoDB</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3 style="margin-top: 0;">Saved Ideas</h3>
+        <div class="field">
+          <label for="iSel">Inspect Saved Idea</label>
+          <select id="iSel" [ngModel]="selectedIdeaKey()" (ngModelChange)="selectIdea($event)">
+            @if (ideas().length === 0) {
+              <option value="">No saved ideas yet</option>
+            }
+            @for (idea of ideas(); track idea.idea_key) {
+              <option [value]="idea.idea_key">{{ idea.status.toUpperCase() }} · {{ idea.problem.slice(0, 52) }}</option>
+            }
+          </select>
+        </div>
+        @if (selectedIdea(); as idea) {
+          <div style="margin-top: 10px;">
+            <div><strong>Problem:</strong> {{ idea.problem }}</div>
+            <div class="sub" style="margin-top: 4px;">
+              Target ARR: ${{ (idea.step_3_flippa.projection_at_target_mrr?.target_arr_usd ?? 0).toLocaleString() }}
+            </div>
+            <div class="actions" style="margin-top: 8px;">
+              @if (api.isSafeHttpUrl(idea.step_2_trustmrr.explore_url)) {
+                <a class="pill pill-accent" [href]="idea.step_2_trustmrr.explore_url" target="_blank" rel="noopener noreferrer">TrustMRR</a>
+              }
+              @if (api.isSafeHttpUrl(idea.step_3_flippa.search_url)) {
+                <a class="pill pill-accent" [href]="idea.step_3_flippa.search_url" target="_blank" rel="noopener noreferrer">Flippa</a>
+              }
+              @if (api.isSafeHttpUrl(idea.step_4_ideabrowser.database_url)) {
+                <a class="pill pill-accent" [href]="idea.step_4_ideabrowser.database_url" target="_blank" rel="noopener noreferrer">IdeaBrowser</a>
+              }
+            </div>
+            <div class="inline-row" style="margin-top: 10px;">
+              <select style="width: 145px;" [ngModel]="ideaEditStage()" (ngModelChange)="ideaEditStage.set($event)">
+                <option value="exploring">exploring</option>
+                <option value="validating">validating</option>
+                <option value="building">building</option>
+                <option value="dropped">dropped</option>
+              </select>
+              <input placeholder="Chosen wedge angle..." [ngModel]="ideaEditAngle()" (ngModelChange)="ideaEditAngle.set($event)" />
+              <button class="primary sm inline-btn" (click)="saveIdeaStage()">Save Stage</button>
+            </div>
+          </div>
+        } @else {
+          <div class="empty-msg">Submit a problem on the left to evaluate TrustMRR, Flippa, and IdeaBrowser steps.</div>
+        }
+      </div>
+    </div>
+  }
+
+  <!-- TAB 4: localLeadGen -->
+  @if (activeTab() === 'leadgen') {
+    <div class="grid-2">
+      <div class="card">
+        <h3 style="margin-top: 0;">Create US Town Lead-Gen Site ($1,000/mo Goal)</h3>
+        <div class="grid-2" style="gap: 8px;">
+          <div class="field"><label for="lgS">Service</label><input id="lgS" [ngModel]="lgService()" (ngModelChange)="lgService.set($event)" /></div>
+          <div class="field"><label for="lgF">Flat Monthly Fee ($)</label><input id="lgF" type="number" [ngModel]="lgFee()" (ngModelChange)="lgFee.set(+$event || 1000)" /></div>
+          <div class="field"><label for="lgC">US Town</label><input id="lgC" [ngModel]="lgCity()" (ngModelChange)="lgCity.set($event)" /></div>
+          <div class="field"><label for="lgSt">State</label><input id="lgSt" [ngModel]="lgState()" (ngModelChange)="lgState.set($event)" /></div>
+          <div class="field"><label for="lgM">Est. Monthly Searches</label><input id="lgM" type="number" [ngModel]="lgSearches()" (ngModelChange)="lgSearches.set(+$event || 0)" /></div>
+          <div class="field"><label for="lgCo">Maps Companies (optional)</label><input id="lgCo" placeholder="Blank = live OSM" [ngModel]="lgCompanies()" (ngModelChange)="lgCompanies.set($event)" /></div>
+        </div>
+        <div class="field" style="margin-top: 8px;">
+          <label for="lgQ">Q&amp;A Question (1 page per question)</label>
+          <input id="lgQ" [ngModel]="lgQuestion()" (ngModelChange)="lgQuestion.set($event)" />
+        </div>
+        <div class="field" style="margin-top: 8px;">
+          <label for="lgD">Required Lead-Connector Disclosure</label>
+          <input id="lgD" [ngModel]="lgDisclosure()" (ngModelChange)="lgDisclosure.set($event)" />
+        </div>
+        <div style="margin-top: 10px;">
+          <button class="primary inline-btn" (click)="submitLeadGen()">Build 6-Step Plan → MongoDB</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3 style="margin-top: 0;">Saved Local Lead-Gen Sites</h3>
+        <div class="field">
+          <label for="lgSel">Select Site Plan</label>
+          <select id="lgSel" [ngModel]="selectedSiteKey()" (ngModelChange)="selectedSiteKey.set($event)">
+            @if (leadgenSites().length === 0) {
+              <option value="">No local sites yet</option>
+            }
+            @for (site of leadgenSites(); track site.site_key) {
+              <option [value]="site.site_key">{{ site.recommended_domain }} ({{ site.status }})</option>
+            }
+          </select>
+        </div>
+        @if (selectedSite(); as site) {
+          <div style="margin-top: 10px;">
+            <div>
+              <strong>{{ site.recommended_domain }}</strong> (~${{ site.estimated_domain_cost_yearly_usd }}/yr) · Goal:
+              ${{ site.flat_monthly_fee_usd }}/mo × {{ site.months_to_10k_goal }}m =
+              ${{ (site.projected_10_month_revenue_usd || 0).toLocaleString() }}
+            </div>
+            <div class="sub" style="margin-top: 4px;">{{ site.connector_disclosure }}</div>
+            <div class="actions" style="margin-top: 10px;">
+              <button class="sm" (click)="patchSelectedSite({ domain_purchased: true, status: 'domain_bought' })">
+                {{ site.domain_purchased ? 'Domain Purchased ✓' : 'Mark Domain Bought' }}
+              </button>
+              <button class="sm" (click)="patchSelectedSite({ google_search_console_submitted: true, status: 'gsc_submitted' })">
+                {{ site.google_search_console_submitted ? 'GSC Submitted ✓' : 'Mark GSC Submitted' }}
+              </button>
+              <button class="sm ok" (click)="patchSelectedSite({ free_trial_calls_given: (site.free_trial_calls_given || 0) + 1, status: 'first_calls_free' })">
+                +1 Free Call ({{ site.free_trial_calls_given }})
+              </button>
+              <button class="sm primary" (click)="patchSelectedSite({ status: 'rented_monthly' })">
+                Mark Rented ($/mo)
+              </button>
+            </div>
+            @if (site.qa_pages.length > 0) {
+              <pre style="margin-top: 10px;">Q: {{ site.qa_pages[0].question }}
+Direct Answer: {{ site.qa_pages[0].first_line_answer }}
+
+{{ site.qa_pages[0].html_snippet }}</pre>
+            }
+          </div>
+        } @else {
+          <div class="empty-msg">Create a US town niche plan on the left to generate Q&amp;A pages and track calls.</div>
+        }
+      </div>
+    </div>
+  }
+</div>
+
+<!-- SAFE EMAIL DRAFT MODAL -->
+@if (selectedLeadModal(); as modalLead) {
+  <div class="modal-backdrop">
+    <div class="modal-card">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+        <strong>{{ modalLead.name }} — {{ modalLead.email_subject }}</strong>
+        <button class="sm" (click)="selectedLeadModal.set(null)">Close</button>
+      </div>
+      <div class="sub">
+        Key: {{ modalLead.lead_key }} · To: {{ modalLead.email || 'No email found' }} · Status: {{ modalLead.status }}
+      </div>
+      <pre style="max-height: 360px;">{{ modalLead.email_body }}</pre>
+      <div class="toolbar" style="margin-top: 12px;">
+        <button
+          class="ok"
+          [disabled]="!(modalLead.email && modalLead.email.includes('@') && modalLead.status === 'Not Sent')"
+          (click)="sendSingleLeadFromModal(modalLead)"
+        >
+          Send Approved Email Now
+        </button>
+      </div>
+    </div>
+  </div>
+}
