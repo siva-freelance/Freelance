@@ -557,6 +557,23 @@ def test_validate_recipient_null_safe_serializers_and_xss_guardrails():
     assert cleaned["status"] == "Not Sent"
     assert cleaned["problems"] == ["single string"]
 
+    norm_dash = serialize_lead({
+        "lead_key": "enterprise_b2b:1",
+        "batch": "enterprise_b2b",
+        "name": "Enterprise Co",
+        "email_body": "Hi team,\n\nQuick preview?\n\n— [Your Name]",
+    })
+    assert norm_dash["email_body"] == "Hi team,\n\nQuick preview?\n\nRegards,\nSiva"
+    assert "[Your Name]" not in norm_dash["email_body"]
+
+    norm_best = serialize_lead({
+        "lead_key": "enterprise_b2b:2",
+        "batch": "enterprise_b2b",
+        "name": "Enterprise Co 2",
+        "email_body": "Hi team,\n\nBest,\n[Your Name]",
+    })
+    assert norm_best["email_body"] == "Hi team,\n\nRegards,\nSiva"
+
     prop = serialize_proposal({
         "source": None,
         "project_url": "https://example.test/p/1",

@@ -14,7 +14,7 @@ from urllib.parse import urlencode, urljoin, urlparse
 from pydantic import ValidationError
 
 from app.config.settings import Settings
-from app.models.dtos import ProjectListingDTO, is_safe_http_url
+from app.models.dtos import ProjectListingDTO, is_safe_http_url, normalize_template_placeholders
 from app.models.repositories import LeadRepository, PlaybookRepository
 from app.services.correlation import log_event
 from app.services.http_client import HostCooldownTracker, is_public_http_url, safe_http_request
@@ -523,6 +523,13 @@ class BusinessSearchService:
             has_subj = isinstance(doc.get("email_subject"), str) and bool(doc["email_subject"].strip())
             has_body = isinstance(doc.get("email_body"), str) and bool(doc["email_body"].strip())
             if has_subj and has_body:
+                if "[your name]" in doc["email_body"].lower():
+                    updated_doc = dict(doc)
+                    updated_doc["email_body"] = normalize_template_placeholders(
+                        doc["email_body"],
+                        self._settings.default_signature,
+                    )
+                    updates.append(updated_doc)
                 continue
 
             name = str(doc.get("name") or "").strip()

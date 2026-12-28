@@ -38,6 +38,22 @@ def normalize_project_type_value(value: str | None) -> str:
     return (value or "").strip().lower().replace("-", "_").replace(" ", "_")
 
 
+def normalize_template_placeholders(body: str | None, signature: str = "Siva") -> str:
+    """Replace legacy '[Your Name]' closings with 'Regards,\\n<signature>' without altering blank/custom bodies."""
+    if not isinstance(body, str) or not body.strip():
+        return ""
+    sig = (signature or "Siva").strip() or "Siva"
+    updated = re.sub(
+        r"(?:\r?\n)*[ \t]*(?:(?:Best|Regards),?[ \t]*\r?\n[ \t]*\[Your Name\]|(?:Best|Regards),[ \t]*\[Your Name\]|[—–-][ \t]*\[Your Name\])\s*$",
+        f"\n\nRegards,\n{sig}",
+        body,
+        flags=re.IGNORECASE,
+    )
+    if "[your name]" in updated.lower():
+        updated = re.sub(r"\[Your Name\]", sig, updated, flags=re.IGNORECASE)
+    return updated
+
+
 def is_safe_http_url(url: str | None) -> bool:
     """Return True only for external http:// or https:// URLs without loopback/private IP literals or CRLF."""
     if not isinstance(url, str):

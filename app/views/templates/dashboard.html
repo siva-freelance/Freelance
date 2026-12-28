@@ -960,6 +960,16 @@
       }
     }
 
+    function normalizeDraftBody(raw) {
+      if (!raw || !raw.trim()) return raw || '';
+      let cleaned = raw.replace(
+        /(?:\r?\n)*[ \t]*(?:(?:best|regards),?[ \t]*\r?\n[ \t]*\[your name\]|(?:best|regards),[ \t]*\[your name\]|[—–-][ \t]*\[your name\])\s*$/i,
+        '\n\nRegards,\nSiva'
+      );
+      if (/\[your name\]/i.test(cleaned)) cleaned = cleaned.replace(/\[your name\]/gi, 'Siva');
+      return cleaned;
+    }
+
     function openDraftModal(lead) {
       document.getElementById('modalTitle').textContent = `${lead.name} — Mail Template`;
       document.getElementById('modalMeta').textContent = `Key: ${lead.lead_key} · Status: ${lead.status}`;
@@ -968,7 +978,7 @@
       const bodyInput = document.getElementById('modalBody');
       emailInput.value = lead.email || '';
       subjInput.value = lead.email_subject || '';
-      bodyInput.value = lead.email_body || '';
+      bodyInput.value = normalizeDraftBody(lead.email_body || '');
 
       async function persistModalEdits() {
         const updated = await runAction(`/api/leads/${encodeURIComponent(lead.lead_key)}/template`, 'PATCH', {

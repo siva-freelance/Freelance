@@ -16,7 +16,12 @@ from typing import Any, Callable
 from pymongo.errors import PyMongoError
 
 from app.config.settings import Settings
-from app.models.dtos import LeadCreateDTO, LeadStatusUpdateDTO, LeadTemplateUpdateDTO
+from app.models.dtos import (
+    LeadCreateDTO,
+    LeadStatusUpdateDTO,
+    LeadTemplateUpdateDTO,
+    normalize_template_placeholders,
+)
 from app.models.repositories import LeadRepository, SentMailRepository
 from app.services.correlation import log_event
 
@@ -53,14 +58,10 @@ def _slugify_key(value: str) -> str:
 def _format_email_body(body: str, signature: str) -> str:
     """Replace legacy signature placeholders with the standard Regards closing."""
     sig = signature.strip() or "Siva"
-    cleaned = body.strip()
-    legacy_closing = re.compile(
-        rf"(?:\s*[—–-]\s*\[Your Name\]|\s*(?:Best|Regards),\s*(?:\[Your Name\]|{re.escape(sig)}))\s*$",
-        re.IGNORECASE,
-    )
-    cleaned = legacy_closing.sub("", cleaned).rstrip()
-    cleaned = re.sub(r"\s*\[Your Name\]\s*$", "", cleaned).rstrip()
-    return f"{cleaned}\n\nRegards,\n{sig}".lstrip()
+    cleaned = normalize_template_placeholders(body.strip(), sig)
+    if re.search(rf"(?:Best|Regards),\s*{re.escape(sig)}\s*$", cleaned, re.IGNORECASE):
+        return re.sub(rf"(?i)\s*Best,\s*({re.escape(sig)})\s*$", f"\n\nRegards,\n{sig}", cleaned).lstrip()
+    return f"{cleaned.rstrip()}\n\nRegards,\n{sig}".lstrip()
 
 
 def _build_email_message(sender: str, recipient: str, subject: str, body: str, message_id: str) -> EmailMessage:
@@ -221,7 +222,7 @@ class OutreachService:
             "problems": payload.problems,
             "message_ready": "Y" if payload.email_body else "N",
             "email_subject": payload.email_subject,
-            "email_body": payload.email_body,
+            "email_body": normalize_template_placeholders(payload.email_body, self._settings.default_signature),
             "offer_anchor": payload.offer_anchor,
             "status": "Not Sent",
             "next_step": payload.next_step,

@@ -505,12 +505,26 @@ export class App implements OnInit {
     });
   }
 
+  private normalizeDraftBody(raw: string): string {
+    if (!raw || !raw.trim()) {
+      return raw || '';
+    }
+    let cleaned = raw.replace(
+      /(?:\r?\n)*[ \t]*(?:(?:best|regards),?[ \t]*\r?\n[ \t]*\[your name\]|(?:best|regards),[ \t]*\[your name\]|[—–-][ \t]*\[your name\])\s*$/i,
+      '\n\nRegards,\nSiva',
+    );
+    if (/\[your name\]/i.test(cleaned)) {
+      cleaned = cleaned.replace(/\[your name\]/gi, 'Siva');
+    }
+    return cleaned;
+  }
+
   openLeadModal(lead: Lead): void {
     this.selectedLeadModal.set(lead);
     this.modalDraftLeadKey.set(lead.lead_key);
     this.modalEmail.set(lead.email || '');
     this.modalSubject.set(lead.email_subject || '');
-    this.modalBody.set(lead.email_body || '');
+    this.modalBody.set(this.normalizeDraftBody(lead.email_body || ''));
   }
 
   closeLeadModal(): void {

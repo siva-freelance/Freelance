@@ -8,7 +8,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
-from app.models.dtos import LeadCreateDTO, is_safe_http_url
+from app.models.dtos import LeadCreateDTO, is_safe_http_url, normalize_template_placeholders
 from app.models.repositories import LeadRepository
 from app.services.correlation import log_event
 
@@ -35,7 +35,7 @@ def _validate_md_doc(raw: dict[str, Any]) -> dict[str, Any] | None:
             website_or_link=safe_link,
             problems=list(raw.get("problems") or []),
             email_subject=raw.get("email_subject", ""),
-            email_body=raw.get("email_body", ""),
+            email_body=normalize_template_placeholders(raw.get("email_body", "")),
             offer_anchor=raw.get("offer_anchor", ""),
             next_step=raw.get("next_step", ""),
         )

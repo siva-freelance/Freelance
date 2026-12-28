@@ -10,6 +10,7 @@ from app.models.dtos import (
     PlaybookDTO,
     SentMailItemDTO,
     is_safe_http_url,
+    normalize_template_placeholders,
 )
 
 
@@ -49,7 +50,7 @@ def _coerce_str_list(value: Any) -> list[str]:
     return [str(value)]
 
 
-def serialize_lead(doc: dict[str, Any]) -> dict[str, Any]:
+def serialize_lead(doc: dict[str, Any], signature: str = "Siva") -> dict[str, Any]:
     """Validate and normalize a MongoDB lead document through LeadResponseDTO."""
     raw_link = _clean_str(doc, "website_or_link")
     safe_link = raw_link.strip() if is_safe_http_url(raw_link) else ""
@@ -69,7 +70,7 @@ def serialize_lead(doc: dict[str, Any]) -> dict[str, Any]:
         problems=_coerce_str_list(doc.get("problems")),
         message_ready=_clean_str(doc, "message_ready", "N") or "N",
         email_subject=_clean_str(doc, "email_subject"),
-        email_body=_clean_str(doc, "email_body"),
+        email_body=normalize_template_placeholders(_clean_str(doc, "email_body"), signature),
         offer_anchor=_clean_str(doc, "offer_anchor"),
         status=_clean_str(doc, "status", "Not Sent") or "Not Sent",
         send_date=_clean_str(doc, "send_date"),
@@ -146,18 +147,6 @@ def serialize_idea(doc: dict[str, Any]) -> dict[str, Any]:
         validation_notes=_clean_str(doc, "validation_notes"),
         created_at=_clean_str(doc, "created_at"),
         updated_at=_clean_str(doc, "updated_at"),
-    )
-    return dto.model_dump()
-
-
-def serialize_playbook(doc: dict[str, Any]) -> dict[str, Any]:
-    """Normalize raw playbook records cleanly for template/JSON output."""
-    dto = PlaybookDTO(
-        playbook_key=_clean_str(doc, "playbook_key"),
-        source=_clean_str(doc, "source"),
-        sheet=_clean_str(doc, "sheet"),
-        rows=list(doc.get("rows") or []),
-        imported_at=_clean_str(doc, "imported_at"),
     )
     return dto.model_dump()
 

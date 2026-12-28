@@ -14,7 +14,7 @@ services:
       - key: ENABLE_BACKGROUND_SEARCH
         value: "true"
       - key: SEARCH_INTERVAL_MINUTES
-        value: "60"
+        value: "2"
       - key: SEARCH_STARTUP_DELAY_SECONDS
         value: "10"
       - key: SEARCH_PAIRS_PER_CYCLE

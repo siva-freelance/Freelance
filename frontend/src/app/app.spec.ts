@@ -273,6 +273,15 @@ describe('App', () => {
     fixture.detectChanges();
 
     const comp = fixture.componentInstance as unknown as Record<string, any>;
+    const crestline = comp['leads']().find((l: any) => l.lead_key === 'local_smb_batch2:1');
+    comp['openLeadModal']({
+      ...crestline,
+      email_body: 'Hi Crestline team,\n\nQuick demo?\n\n— [Your Name]',
+    });
+    expect(comp['modalBody']()).toBe('Hi Crestline team,\n\nQuick demo?\n\nRegards,\nSiva');
+    expect(comp['modalBody']()).not.toContain('[Your Name]');
+    comp['closeLeadModal']();
+
     const marina = comp['leads']().find((l: any) => l.lead_key === 'agent_chennai_clinics:marina');
     expect(marina.email_subject).toBe('');
 
