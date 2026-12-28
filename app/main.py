@@ -14,7 +14,9 @@ from app.config.settings import Settings, get_settings
 from app.controllers.api_controller import router as api_router
 from app.controllers.web_controller import router as web_router
 from app.models.database import MongoManager
+from app.search_worker import execute_unified_search
 from app.services.correlation import log_event, reset_request_id, set_request_id
+from app.services.scheduler_service import BackgroundSearchScheduler
 
 logger = logging.getLogger("freelance_mvc")
 
@@ -40,19 +42,30 @@ def create_app(
     async def lifespan(app: FastAPI):
         app.state.settings = cfg
         app.state.mongo = mongo
+        scheduler = BackgroundSearchScheduler(
+            lambda full_rotation=False: execute_unified_search(cfg, full_rotation=full_rotation),
+            interval_seconds=float(cfg.search_interval_minutes * 60),
+            startup_delay_seconds=float(cfg.search_startup_delay_seconds),
+        )
+        app.state.scheduler = scheduler
         try:
             mongo.ensure_indexes()
         except (PyMongoError, ValueError) as exc:
             # Degrade gracefully on boot if Atlas is temporarily unreachable; /health reports status
             log_event(logger, "mongo_startup_warning", level=logging.WARNING, error=type(exc).__name__)
-        yield
-        mongo.close()
+        if cfg.enable_background_search:
+            scheduler.start()
+        try:
+            yield
+        finally:
+            scheduler.stop()
+            mongo.close()
 
     app = FastAPI(title=cfg.app_name, version=cfg.app_version, lifespan=lifespan)
 
     app.add_middleware(
         CORSMiddleware,
-        allow_origins=["http://localhost:4200", "http://127.0.0.1:4200"],
+        allow_origins=list(cfg.cors_origins),
         allow_credentials=False,
         allow_methods=["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
         allow_headers=["Content-Type", "X-Request-ID"],

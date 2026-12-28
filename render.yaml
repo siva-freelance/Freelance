@@ -1,0 +1,32 @@
+services:
+  - type: web
+    name: freelance-outreach
+    runtime: docker
+    dockerfilePath: ./Dockerfile
+    dockerContext: .
+    healthCheckPath: /health
+    # Starter ($7/mo) stays awake 24/7 for background lead discovery & allows outbound SMTP (465/587).
+    # Free tier spins down after 15 minutes of inactivity and blocks outbound SMTP ports.
+    plan: starter
+    envVars:
+      - key: APP_ENV
+        value: production
+      - key: ENABLE_BACKGROUND_SEARCH
+        value: "true"
+      - key: SEARCH_INTERVAL_MINUTES
+        value: "60"
+      - key: SEARCH_STARTUP_DELAY_SECONDS
+        value: "10"
+      - key: SEARCH_PAIRS_PER_CYCLE
+        value: "4"
+      - key: MONGO_DB_NAME
+        value: freelance_outreach
+
+# Optional Render Cron Job alternative (runs one full sweep across all cities/categories into MongoDB Atlas):
+# - type: cron
+#   name: freelance-lead-search-cron
+#   runtime: docker
+#   dockerfilePath: ./Dockerfile
+#   dockerContext: .
+#   schedule: "0 * * * *"
+#   dockerCommand: python -m app.render_entry --worker-once --full-rotation

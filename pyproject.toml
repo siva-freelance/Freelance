@@ -44,14 +44,22 @@ yc_oss_source_url = "https://yc-oss.github.io/api/companies/all.json"
 overpass_api_url = "https://overpass-api.de/api/interpreter"
 photon_api_url = "https://photon.komoot.io/api"
 geoapify_places_url = "https://api.geoapify.com/v2/places"
+remotive_api_url = "https://remotive.com/api/remote-jobs?category=software-dev"
+arbeitnow_api_url = "https://www.arbeitnow.com/api/job-board-api"
+hn_algolia_url = "https://hn.algolia.com/api/v1/search_by_date?query=freelance&tags=story"
+npi_registry_url = "https://npiregistry.cms.hhs.gov/api/?version=2.1&enumeration_type=NPI-2&taxonomy_description=Dentist&limit=10"
 trustmrr_base_url = "https://trustmrr.com/api/v1/startups"
 trustmrr_discovery_url = "https://trustmrr.com/api/ai/discovery"
 external_user_agent = "FreelanceOutreachMVC/0.1 (personal research tool)"
-search_cities = ["Chennai", "Bengaluru"]
-search_business_types = ["clinics", "cafes"]
+search_cities = ["Chennai", "Bengaluru", "Mumbai", "Hyderabad", "Austin", "Denver"]
+search_business_types = ["clinics", "dental", "cafes", "coaching", "plumbers", "roofing"]
 search_service = "Websites, AI automation, Software Development"
 search_offer = "landing page in 5 days, ₹8,000–15,000"
 search_limit_per_city = 10
+search_pairs_per_cycle = 4
+enable_background_search = false
+search_interval_minutes = 60
+search_startup_delay_seconds = 10
 pph_http_timeout_seconds = 20
 pph_max_attempts = 3
 pph_default_days = 30

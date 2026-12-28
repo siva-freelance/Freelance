@@ -1,11 +1,12 @@
 """REST API controller exposing streamlined search, outreach, idea, and local lead-gen endpoints."""
 
+from contextlib import nullcontext
 import http.client
 import imaplib
 import smtplib
 from urllib.error import HTTPError, URLError
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query
+from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
 
 from app.config.settings import Settings
 from app.controllers.deps import (
@@ -69,10 +70,13 @@ router = APIRouter()
 
 @router.get("/health", response_model=HealthResponseDTO, tags=["System"])
 def health(
+    request: Request,
     settings: Settings = Depends(get_settings_dep),
     mongo: MongoManager = Depends(get_mongo_dep),
 ) -> HealthResponseDTO:
-    """Readiness probe checking MongoDB connectivity and repository counts."""
+    """Readiness probe checking MongoDB connectivity and scheduler telemetry."""
+    sched = getattr(request.app.state, "scheduler", None)
+    sched_snap = sched.snapshot() if sched is not None else None
     try:
         counts = collect_health_counts(mongo)
         return HealthResponseDTO(
@@ -82,6 +86,7 @@ def health(
             environment=settings.app_env,
             mongo_connected=True,
             counts=counts,
+            scheduler=sched_snap,
         )
     except (PyMongoError, ValueError) as exc:
         return HealthResponseDTO(
@@ -91,6 +96,7 @@ def health(
             environment=settings.app_env,
             mongo_connected=False,
             error=type(exc).__name__,
+            scheduler=sched_snap,
         )
 
 
@@ -134,13 +140,17 @@ def update_lead_status(
 
 @router.get("/api/search", response_model=UnifiedSearchResponseDTO, tags=["Unified Search"])
 def unified_search(
+    request: Request,
     pph_service: PphService = Depends(get_pph_service),
     md_service: MdSyncService = Depends(get_md_sync_service),
     agent_service: BusinessSearchService = Depends(get_business_search_service),
 ) -> dict:
     """Parameter-free search: discovers leads across SOURCE_CATALOG + mdFiles + OSM, saves to MongoDB, and drafts email templates."""
+    scheduler = getattr(request.app.state, "scheduler", None)
+    lock_cm = scheduler.hold_lock(blocking=True) if scheduler is not None else nullcontext(True)
     try:
-        res = agent_service.run_unified_search(pph_service=pph_service, md_sync_service=md_service)
+        with lock_cm:
+            res = agent_service.run_unified_search(pph_service=pph_service, md_sync_service=md_service)
     except (HTTPError, URLError, http.client.HTTPException, TimeoutError, OSError, ValueError, RuntimeError) as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 

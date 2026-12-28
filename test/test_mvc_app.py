@@ -11,6 +11,7 @@ import pydantic
 from pymongo.errors import PyMongoError
 import pytest
 
+import app.config.settings as settings_mod
 from app.config.settings import Settings, get_settings
 from app.controllers.deps import (
     get_business_search_service,
@@ -420,6 +421,10 @@ def _test_settings(tmp_path: Path, **overrides) -> Settings:
         geoapify_places_url="https://example.test/geoapify",
         trustmrr_base_url="https://example.test/trustmrr",
         trustmrr_discovery_url="https://example.test/trustmrr-discovery",
+        remotive_api_url="https://example.test/remotive",
+        arbeitnow_api_url="https://example.test/arbeitnow",
+        hn_algolia_url="https://example.test/hn.algolia",
+        npi_registry_url="https://example.test/npiregistry",
         search_cities=("Chennai",),
         search_business_types=("clinics",),
     )
@@ -1110,3 +1115,372 @@ def test_angular_spa_static_serving_and_cors():
             cors_res = client.get("/api/leads", headers={"Origin": "http://localhost:4200"})
             assert cors_res.status_code == 200
             assert cors_res.headers.get("access-control-allow-origin") == "http://localhost:4200"
+
+
+def test_render_secret_env_port_cors_and_root_resolution(monkeypatch):
+    for k in (
+        "MONGO_STRING", "MONGO_USER", "MONGO_PASSWORD", "MONGO_DB_NAME",
+        "GMAIL_ADDRESS", "GMAIL_APP_PASSWORD", "APP_ENV", "APP_HOST",
+        "APP_PORT", "PORT", "ENV_FILE", "RENDER", "RENDER_EXTERNAL_URL", "CORS_ORIGINS",
+    ):
+        monkeypatch.delenv(k, raising=False)
+
+    with TemporaryDirectory() as td:
+        tmp = Path(td)
+        pyproject = tmp / "pyproject.toml"
+        pyproject.write_text('[project]\nname = "render-test"\nversion = "1.2.3"\n', encoding="utf-8")
+        missing_env = tmp / "missing.env"
+        secret_env = tmp / "etc_secrets.env"
+        secret_env.write_text(
+            "MONGO_STRING=mongodb+srv://render.example.net/?appName=Cluster0\n"
+            "GMAIL_ADDRESS=render@example.com\n"
+            "APP_HOST=127.0.0.1\n"
+            "APP_PORT=8000\n",
+            encoding="utf-8",
+        )
+        monkeypatch.setattr(settings_mod, "DEFAULT_ENV", missing_env)
+        monkeypatch.setattr(settings_mod, "RENDER_SECRET_ENV", secret_env)
+        monkeypatch.setenv("PORT", "10000")
+        monkeypatch.setenv("RENDER_EXTERNAL_URL", "https://freelance-app.onrender.com/")
+        monkeypatch.setenv("CORS_ORIGINS", "https://custom.example.com/,  ")
+
+        # 1. Non-editable install root fallback resolves cwd when package root lacks pyproject.toml
+        pkg_root = tmp / "site_pkg"
+        pkg_root.mkdir()
+        assert settings_mod._resolve_root_dir(package_root=pkg_root, cwd=tmp) == tmp
+
+        # 2. Candidate resolution checks DEFAULT_ENV then RENDER_SECRET_ENV unless ENV_FILE or explicit env_path given
+        assert settings_mod.resolve_env_candidates(env_path=None, render_secret_env=secret_env) == [
+            missing_env,
+            secret_env,
+        ]
+        monkeypatch.setenv("ENV_FILE", str(tmp / "explicit.env"))
+        assert settings_mod.resolve_env_candidates(env_path=None, render_secret_env=secret_env) == [
+            tmp / "explicit.env"
+        ]
+        monkeypatch.delenv("ENV_FILE", raising=False)
+        assert settings_mod.resolve_env_candidates(env_path=tmp / "custom.env", render_secret_env=secret_env) == [
+            tmp / "custom.env"
+        ]
+
+        # 3. PORT overrides APP_PORT in /etc/secrets/.env, defaults host to 0.0.0.0, & loads Render secret env
+        get_settings.cache_clear()
+        try:
+            cfg = get_settings(pyproject_path=pyproject)
+            assert cfg.gmail_address == "render@example.com"
+            assert "render.example.net" in cfg.mongo_uri
+            assert cfg.app_port == 10000
+            assert cfg.app_host == "0.0.0.0"
+            assert "https://freelance-app.onrender.com" in cfg.cors_origins
+            assert "https://custom.example.com" in cfg.cors_origins
+
+            # 4. CORSMiddleware honors cfg.cors_origins dynamically & /health exposes scheduler telemetry
+            app = create_app(settings=cfg, mongo_manager=FakeMongoManager(healthy=True))
+            app.dependency_overrides[get_lead_repo] = lambda: InMemoryLeadRepo()
+            with TestClient(app) as client:
+                res = client.get(
+                    "/api/leads",
+                    headers={"Origin": "https://freelance-app.onrender.com"},
+                )
+                assert res.status_code == 200
+                assert res.headers.get("access-control-allow-origin") == "https://freelance-app.onrender.com"
+                health_json = client.get("/health").json()
+                assert isinstance(health_json.get("scheduler"), dict)
+                assert "cycles_completed" in health_json["scheduler"]
+        finally:
+            get_settings.cache_clear()
+
+
+def test_open_feeds_npi_contact_subpage_and_cursor_rotation():
+    with TemporaryDirectory() as td:
+        tmp = Path(td)
+        lead_repo = InMemoryLeadRepo()
+        pph_repo = InMemoryPphRepo()
+        playbook_repo = InMemoryPlaybookRepo()
+        now_dt = datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat(timespec="seconds")
+
+        fetched_urls: list[str] = []
+
+        def fake_http(url, _t, _ua, **_kw):
+            fetched_urls.append(url)
+            if "clinic.example.test/contact" in url:
+                return "<html><body>Reach us at desk@clinic.example.test for bookings.</body></html>"
+            if "clinic.example.test" in url:
+                return (
+                    '<html><head><meta name="viewport" content="width=device-width">'
+                    '<link rel="stylesheet" href="/css/contact.css">'
+                    '<script>const x = "noise@clinic.example.test";</script></head>'
+                    '<body><a href="#contact">Jump</a>'
+                    '<a href="http://169.254.169.254/contact">Bad</a>'
+                    '<a href="https://evil-other.example.org/contact">Other Host</a>'
+                    '<a href="http://clinic.example.test/contact">HTTP Downgrade</a>'
+                    '<span>noreply@clinic.example.test</span>'
+                    '<a href="/contact">Contact Us</a></body></html>'
+                )
+            if "remotive" in url:
+                return json.dumps({
+                    "jobs": [
+                        {
+                            "id": 11,
+                            "url": "https://remotive.com/remote-jobs/software-dev/react-11",
+                            "title": "Freelance React Dashboard",
+                            "company_name": "Northstar",
+                            "job_type": "contract",
+                            "publication_date": now_iso,
+                            "candidate_required_location": "USA Only",
+                            "description": "<p>Contract React build</p>",
+                        },
+                        {
+                            "id": 12,
+                            "url": "https://remotive.com/remote-jobs/software-dev/ft-12",
+                            "title": "Senior Engineer",
+                            "company_name": "BigCo",
+                            "job_type": "full_time",
+                            "publication_date": now_iso,
+                            "candidate_required_location": "USA Only",
+                            "description": "<p>Manage vendor contract budgets</p>",
+                        },
+                    ]
+                })
+            if "arbeitnow" in url:
+                return json.dumps({
+                    "data": [
+                        {
+                            "slug": "freelance-fastapi-22",
+                            "company_name": "EuroSaaS",
+                            "title": "Freelance FastAPI Microservice",
+                            "description": "<p>Remote US/UK contract sprint</p>",
+                            "remote": True,
+                            "url": "https://www.arbeitnow.com/jobs/freelance-fastapi-22",
+                            "tags": ["Python", "Contract"],
+                            "job_types": ["Freelance"],
+                            "location": "London, UK",
+                            "created_at": int(now_dt.timestamp()),
+                        },
+                        {
+                            "slug": "berlin-ops-23",
+                            "company_name": "BerlinGmbH",
+                            "title": "Freelance Ops",
+                            "description": "<p>Local Berlin office</p>",
+                            "remote": False,
+                            "url": "https://www.arbeitnow.com/jobs/berlin-ops-23",
+                            "tags": ["Ops"],
+                            "job_types": ["Freelance"],
+                            "location": "Berlin, Germany",
+                            "created_at": int(now_dt.timestamp()),
+                        },
+                    ]
+                })
+            if "hn.algolia" in url:
+                return json.dumps({
+                    "hits": [{
+                        "objectID": "42001",
+                        "title": "Ask HN: Looking for freelance AI automation dev",
+                        "url": "https://startup-hn.example.test",
+                        "author": "founder42",
+                        "created_at": now_iso,
+                    }]
+                })
+            if "npiregistry" in url:
+                return json.dumps({
+                    "result_count": 1,
+                    "results": [{
+                        "number": "1234567890",
+                        "basic": {"organization_name": "Sunbelt Dental Clinic"},
+                        "taxonomies": [{"desc": "Dentist", "primary": True}],
+                        "addresses": [{"address_purpose": "LOCATION", "city": "Austin", "state": "TX", "telephone_number": "512-555-0199"}],
+                    }],
+                })
+            if "photon" in url:
+                return json.dumps({
+                    "features": [{"geometry": {"coordinates": [77.59, 12.97]}, "properties": {"name": "City"}}]
+                })
+            if "overpass" in url:
+                return json.dumps({"elements": []})
+            raise TimeoutError(f"skip: {url}")
+
+        cfg = _test_settings(
+            tmp,
+            search_cities=("Chennai", "Mumbai"),
+            search_business_types=("clinics", "dental"),
+            search_pairs_per_cycle=2,
+        )
+        biz_svc = BusinessSearchService(
+            settings=cfg,
+            lead_repo=lead_repo,
+            playbook_repo=playbook_repo,
+            http_fn=fake_http,
+        )
+        pph_svc = PphService(
+            settings=cfg,
+            repo=pph_repo,
+            fetcher=lambda *_a, **_kw: (_ for _ in ()).throw(TimeoutError("skip")),
+            lead_repo=lead_repo,
+        )
+        md_svc = MdSyncService(md_dir=tmp / "no_md", lead_repo=lead_repo)
+
+        # 1. /contact same-origin extraction follows only <a href="/contact">, skips CSS/fragment/downgrades/script/noreply
+        v_status, _probs, _score, email = biz_svc.audit_website("https://clinic.example.test")
+        assert v_status == "verified"
+        assert email == "desk@clinic.example.test"
+        assert not any(
+            bad in u
+            for u in fetched_urls
+            for bad in ("169.254.169.254", "evil-other.example.org", "contact.css", "http://clinic.example.test")
+        )
+
+        # 2. Cycle 1 scans pairs [0,1] + discovers Remotive, Arbeitnow, HN, and NPI clients & reconciles counts
+        run1 = biz_svc.run_unified_search(pph_service=pph_svc, md_sync_service=md_svc)
+        assert run1["catalog_total"] == 16
+        assert run1["proposals_high"] + run1["proposals_medium"] + run1["proposals_skipped"] == run1["proposals_saved"]
+        pairs1 = [(r["city"], r["business_type"]) for r in run1["agent_summary"]["runs"]]
+        assert pairs1 == [("Chennai", "clinics"), ("Chennai", "dental")]
+        assert "source_catalog_hn:42001" in lead_repo.rows
+        assert "npi_clinic:1234567890" in lead_repo.rows
+        prop_urls = {p["project_url"] for p in pph_repo.list_proposals(limit=20)}
+        assert "https://remotive.com/remote-jobs/software-dev/react-11" in prop_urls
+        assert "https://www.arbeitnow.com/jobs/freelance-fastapi-22" in prop_urls
+        assert "https://remotive.com/remote-jobs/software-dev/ft-12" not in prop_urls
+        assert "https://www.arbeitnow.com/jobs/berlin-ops-23" not in prop_urls
+
+        # Enrich existing HN/NPI lead & re-run: stored email & template MUST survive!
+        lead_repo.update_fields("npi_clinic:1234567890", {"email": "frontdesk@sunbeltdental.test"})
+        saved_subj = lead_repo.get_by_key("source_catalog_hn:42001")["email_subject"]
+        saved_body = lead_repo.get_by_key("source_catalog_hn:42001")["email_body"]
+
+        # 3. Cycle 2 advances persistent cursor to pairs [2,3] & preserves HN/NPI emails and drafts
+        run2 = biz_svc.run_unified_search(pph_service=pph_svc, md_sync_service=md_svc)
+        pairs2 = [(r["city"], r["business_type"]) for r in run2["agent_summary"]["runs"]]
+        assert pairs2 == [("Mumbai", "clinics"), ("Mumbai", "dental")]
+        assert lead_repo.get_by_key("npi_clinic:1234567890")["email"] == "frontdesk@sunbeltdental.test"
+        assert lead_repo.get_by_key("source_catalog_hn:42001")["email_subject"] == saved_subj
+        assert lead_repo.get_by_key("source_catalog_hn:42001")["email_body"] == saved_body
+
+        # 4. full_rotation=True sweeps all 4 pairs in one worker run
+        run_full = biz_svc.run_unified_search(pph_service=pph_svc, md_sync_service=md_svc, full_rotation=True)
+        assert len(run_full["agent_summary"]["runs"]) == 4
+
+
+def test_background_scheduler_concurrency_errors_and_worker_cli():
+    import threading
+    from app.services.scheduler_service import BackgroundSearchScheduler
+    from app import search_worker
+
+    started = threading.Event()
+    release = threading.Event()
+    call_count = 0
+
+    def blocking_runner(_full_rotation: bool = False):
+        nonlocal call_count
+        call_count += 1
+        started.set()
+        release.wait(timeout=2)
+        return {"total_leads_saved": 3, "proposals_saved": 2}
+
+    sched = BackgroundSearchScheduler(blocking_runner, interval_seconds=3600, startup_delay_seconds=60)
+    bg_thread = threading.Thread(target=sched.run_once, kwargs={"trigger": "test_1", "blocking": True})
+    bg_thread.start()
+    assert started.wait(timeout=2)
+
+    # Overlapping non-blocking tick skips cleanly without racing
+    overlap = sched.run_once(trigger="overlap", blocking=False)
+    assert overlap["status"] == "skipped"
+    assert sched.snapshot()["cycles_skipped"] == 1
+
+    release.set()
+    bg_thread.join(timeout=2)
+    assert call_count == 1
+    assert sched.snapshot()["cycles_completed"] == 1
+
+    # Exception in runner logs error type ONLY (never leaks connection URI or secret credentials)
+    failing = BackgroundSearchScheduler(
+        lambda _f=False: (_ for _ in ()).throw(DatabaseUnavailableError("mongodb+srv://u:SECRET_PASS@cluster/"))
+    )
+    err_res = failing.run_once(trigger="err_test", blocking=False)
+    assert err_res["status"] == "error"
+    snap = failing.snapshot()
+    assert snap["cycles_failed"] == 1
+    assert snap["last_error"] == "DatabaseUnavailableError"
+    assert "SECRET_PASS" not in snap["last_error"]
+
+    # Background loop starts, executes startup cycle, and stops cleanly
+    loop_done = threading.Event()
+    loop_sched = BackgroundSearchScheduler(
+        lambda _f=False: (loop_done.set(), {"ok": True})[1],
+        interval_seconds=60,
+        startup_delay_seconds=0.01,
+    )
+    loop_sched.start()
+    assert loop_done.wait(timeout=2)
+    loop_sched.stop(timeout_seconds=2)
+
+    # Standalone CLI (--once) works cleanly and returns non-zero on DatabaseUnavailableError
+    ran_args = []
+    get_settings.cache_clear()
+    try:
+        assert search_worker.main(
+            ["--once", "--full-rotation"],
+            runner_override=lambda full: (ran_args.append(full), {"total_leads_saved": 5})[1],
+        ) == 0
+        assert ran_args == [True]
+        assert search_worker.main(
+            ["--once"],
+            runner_override=lambda _f: (_ for _ in ()).throw(DatabaseUnavailableError("no atlas")),
+        ) == 1
+    finally:
+        get_settings.cache_clear()
+
+
+def test_render_entrypoint_staging_and_deploy_files(monkeypatch):
+    from app import render_entry
+
+    with TemporaryDirectory() as td:
+        tmp = Path(td)
+        missing_secret = tmp / "no-secret.env"
+        assert render_entry.stage_secret_env(source=missing_secret, dest=tmp / "out.env") is None
+
+        secret_src = tmp / "secret.env"
+        secret_src.write_text("MONGO_STRING=mongodb+srv://host.test/\nGMAIL_ADDRESS=bot@test.com\n", encoding="utf-8")
+        staged = render_entry.stage_secret_env(source=secret_src, dest=tmp / "staged" / ".env")
+        assert staged is not None
+        assert staged.read_text(encoding="utf-8") == secret_src.read_text(encoding="utf-8")
+
+        monkeypatch.setenv("PORT", "10000")
+        monkeypatch.setenv("APP_HOST", "127.0.0.1")
+        args = render_entry.build_uvicorn_args()
+        assert args == [
+            "app.main:app",
+            "--host",
+            "0.0.0.0",
+            "--port",
+            "10000",
+            "--proxy-headers",
+            "--forwarded-allow-ips",
+            "*",
+        ]
+
+        worker_cmd = render_entry.build_worker_args(full_rotation=True, watch=False)
+        assert worker_cmd == ["app.search_worker", "--once", "--full-rotation"]
+
+    repo_root = Path(__file__).resolve().parent.parent
+    dockerfile = (repo_root / "Dockerfile").read_text(encoding="utf-8")
+    assert "FROM node:22-slim" in dockerfile
+    assert "FROM python:3.12-slim" in dockerfile
+    assert "docs/ARCHITECTURE.md" in dockerfile
+    assert "npm ci" in dockerfile
+    assert "npm run build" in dockerfile
+    assert "frontend/dist/freelance-ui/browser" in dockerfile
+    assert "pip install --no-cache-dir -e ." in dockerfile
+    assert "appuser" in dockerfile
+    assert '"app.render_entry"' in dockerfile
+
+    dockerignore = (repo_root / ".dockerignore").read_text(encoding="utf-8")
+    for ignored in (".env", "**/.venv/", "app/.venv/", "**/__pycache__/", "**/*.pyc", "frontend/node_modules/", "frontend/dist/", "mdFiles/"):
+        assert ignored in dockerignore
+
+    render_yaml = (repo_root / "render.yaml").read_text(encoding="utf-8")
+    assert "runtime: docker" in render_yaml
+    assert "dockerfilePath: ./Dockerfile" in render_yaml
+    assert "healthCheckPath: /health" in render_yaml
+    assert "ENABLE_BACKGROUND_SEARCH" in render_yaml

@@ -8,9 +8,52 @@ import re
 import tomllib
 import urllib.parse
 
-ROOT_DIR = Path(__file__).resolve().parent.parent.parent
+def _resolve_root_dir(package_root: Path | None = None, cwd: Path | None = None) -> Path:
+    """Locate project root across editable installs and Render non-editable runtime working dirs."""
+    explicit_root = os.environ.get("APP_ROOT", "").strip()
+    if explicit_root:
+        candidate = Path(explicit_root)
+        if candidate.is_dir():
+            return candidate
+    pkg = package_root or Path(__file__).resolve().parent.parent.parent
+    if (pkg / "pyproject.toml").is_file():
+        return pkg
+    working_dir = cwd or Path.cwd()
+    if (working_dir / "pyproject.toml").is_file():
+        return working_dir
+    return pkg
+
+
+ROOT_DIR = _resolve_root_dir()
 DEFAULT_PYPROJECT = ROOT_DIR / "pyproject.toml"
 DEFAULT_ENV = ROOT_DIR / ".env"
+RENDER_SECRET_ENV = Path("/etc/secrets/.env")
+
+
+def resolve_env_candidates(
+    env_path: Path | None = None,
+    render_secret_env: Path = RENDER_SECRET_ENV,
+) -> list[Path]:
+    """Return ordered env file candidates while preserving explicit test isolation."""
+    if env_path is not None:
+        return [env_path]
+    override_env = os.environ.get("ENV_FILE", "").strip()
+    if override_env:
+        return [Path(override_env)]
+    return [DEFAULT_ENV, render_secret_env]
+
+
+def _parse_cors_origins(raw_origins: str = "", render_external_url: str = "") -> tuple[str, ...]:
+    """Build normalized CORS allowlist combining local Angular dev ports and Render URL."""
+    origins: list[str] = ["http://localhost:4200", "http://127.0.0.1:4200"]
+    candidates = [item.strip() for item in raw_origins.split(",") if item.strip()]
+    if render_external_url.strip():
+        candidates.append(render_external_url.strip())
+    for candidate in candidates:
+        normalized = candidate.rstrip("/")
+        if normalized and normalized not in origins:
+            origins.append(normalized)
+    return tuple(origins)
 
 
 def load_env_file(env_path: Path = DEFAULT_ENV) -> None:
@@ -99,6 +142,15 @@ class Settings:
     search_service: str = "Websites, AI automation, Software Development"
     search_offer: str = "landing page in 5 days, ₹8,000–15,000"
     search_limit_per_city: int = 10
+    search_pairs_per_cycle: int = 4
+    remotive_api_url: str = "https://remotive.com/api/remote-jobs?category=software-dev"
+    arbeitnow_api_url: str = "https://www.arbeitnow.com/api/job-board-api"
+    hn_algolia_url: str = "https://hn.algolia.com/api/v1/search_by_date?query=freelance&tags=story"
+    npi_registry_url: str = "https://npiregistry.cms.hhs.gov/api/?version=2.1&enumeration_type=NPI-2&taxonomy_description=Dentist&limit=10"
+    enable_background_search: bool = False
+    search_interval_minutes: int = 60
+    search_startup_delay_seconds: int = 10
+    cors_origins: tuple[str, ...] = ("http://localhost:4200", "http://127.0.0.1:4200")
 
 
 def _build_mongo_uri(raw_uri: str, user: str, password: str) -> str:
@@ -116,10 +168,11 @@ def _build_mongo_uri(raw_uri: str, user: str, password: str) -> str:
 @lru_cache(maxsize=1)
 def get_settings(
     pyproject_path: Path = DEFAULT_PYPROJECT,
-    env_path: Path = DEFAULT_ENV,
+    env_path: Path | None = None,
 ) -> Settings:
-    """Return cached application settings built from pyproject.toml and .env."""
-    load_env_file(env_path)
+    """Return cached application settings built from pyproject.toml and env files."""
+    for candidate in resolve_env_candidates(env_path, render_secret_env=RENDER_SECRET_ENV):
+        load_env_file(candidate)
     toml_data = load_toml_config(pyproject_path)
     proj = toml_data.get("project", {})
     cfg = toml_data.get("app", {})
@@ -127,13 +180,28 @@ def get_settings(
     raw_uri = os.environ.get("MONGO_STRING", "").strip()
     mongo_user = os.environ.get("MONGO_USER", "").strip()
     mongo_password = os.environ.get("MONGO_PASSWORD", "").strip()
+    port_raw = os.environ.get("PORT", "").strip() or os.environ.get("APP_PORT", "").strip() or "8000"
+    raw_host = os.environ.get("APP_HOST", "").strip()
+    is_hosted = bool(os.environ.get("PORT") or os.environ.get("RENDER"))
+    effective_host = (
+        "0.0.0.0"
+        if (is_hosted and raw_host in {"", "127.0.0.1", "localhost"})
+        else (raw_host or "127.0.0.1")
+    )
+
+    raw_bg = os.environ.get("ENABLE_BACKGROUND_SEARCH", "").strip().lower()
+    bg_enabled = (
+        raw_bg in {"1", "true", "yes", "on"}
+        if raw_bg
+        else bool(cfg.get("enable_background_search", False))
+    )
 
     return Settings(
         app_name=str(cfg.get("title", proj.get("name", "Freelance Outreach & Lead Engine"))),
         app_version=str(proj.get("version", "0.1.0")),
         app_env=os.environ.get("APP_ENV", "development").strip(),
-        app_host=os.environ.get("APP_HOST", "127.0.0.1").strip(),
-        app_port=int(os.environ.get("APP_PORT", "8000")),
+        app_host=effective_host,
+        app_port=int(port_raw),
         mongo_uri=_build_mongo_uri(raw_uri, mongo_user, mongo_password),
         mongo_db_name=os.environ.get("MONGO_DB_NAME", str(cfg.get("mongo_db_name", "freelance_outreach"))).strip(),
         mongo_server_selection_timeout_ms=int(cfg.get("mongo_server_selection_timeout_ms", 10000)),
@@ -175,4 +243,16 @@ def get_settings(
         search_service=str(cfg.get("search_service", "Websites, AI automation, Software Development")),
         search_offer=str(cfg.get("search_offer", "landing page in 5 days, ₹8,000–15,000")),
         search_limit_per_city=int(cfg.get("search_limit_per_city", 10)),
+        search_pairs_per_cycle=max(1, int(os.environ.get("SEARCH_PAIRS_PER_CYCLE", str(cfg.get("search_pairs_per_cycle", 4))))),
+        remotive_api_url=str(cfg.get("remotive_api_url", "https://remotive.com/api/remote-jobs?category=software-dev")),
+        arbeitnow_api_url=str(cfg.get("arbeitnow_api_url", "https://www.arbeitnow.com/api/job-board-api")),
+        hn_algolia_url=str(cfg.get("hn_algolia_url", "https://hn.algolia.com/api/v1/search_by_date?query=freelance&tags=story")),
+        npi_registry_url=str(cfg.get("npi_registry_url", "https://npiregistry.cms.hhs.gov/api/?version=2.1&enumeration_type=NPI-2&taxonomy_description=Dentist&limit=10")),
+        enable_background_search=bg_enabled,
+        search_interval_minutes=max(1, int(os.environ.get("SEARCH_INTERVAL_MINUTES", str(cfg.get("search_interval_minutes", 60))))),
+        search_startup_delay_seconds=max(0, int(os.environ.get("SEARCH_STARTUP_DELAY_SECONDS", str(cfg.get("search_startup_delay_seconds", 10))))),
+        cors_origins=_parse_cors_origins(
+            os.environ.get("CORS_ORIGINS", ""),
+            os.environ.get("RENDER_EXTERNAL_URL", ""),
+        ),
     )

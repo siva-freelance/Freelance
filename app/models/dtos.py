@@ -607,3 +607,4 @@ class HealthResponseDTO(StrictDTO):
     mongo_connected: bool
     counts: dict[str, int] = Field(default_factory=dict)
     error: str = ""
+    scheduler: dict[str, Any] | None = None

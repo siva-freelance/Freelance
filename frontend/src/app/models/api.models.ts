@@ -24,6 +24,7 @@ export interface HealthResponse {
   mongo_connected: boolean;
   counts: Record<string, number>;
   error: string;
+  scheduler?: Record<string, unknown>;
 }
 
 export interface Lead {

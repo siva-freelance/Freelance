@@ -14,3 +14,8 @@
 
 ## 3. Redundant Endpoints Pruned
 - Removed `/api/pph/*`, `/api/jobs/scan`, `/api/sources`, `/api/leads/sync-md`, `/api/search/all`, `/api/search/leads`, and `job_scan_scheduler.py`.
+
+## 4. Render 24/7 Discovery & Container Deployment
+- **Expanded Open Client & Maps Pipeline (`app/services/business_search_service.py`):** Rotates `search_cities × search_business_types` slices via persistent MongoDB cursor (`agent_search_cursor`), crawls at most 1 same-origin `/contact` subpage for missing emails, and pulls keyless open directories (`Remotive`, `Arbeitnow`, `HN Algolia`, `US CMS NPI Registry`) while preserving `SOURCE_CATALOG` (`16`).
+- **24/7 Scheduler & Worker CLI (`app/services/scheduler_service.py`, `app/search_worker.py`):** Lock-guarded background loop (`ENABLE_BACKGROUND_SEARCH`, `SEARCH_INTERVAL_MINUTES`) inside FastAPI lifespan plus standalone `python -m app.search_worker --once|--watch` CLI.
+- **Render Container (`Dockerfile`, `render.yaml`, `app/render_entry.py`):** Multi-stage Node 22 + Python 3.12 build staging Render Secret Files (`/etc/secrets/.env`) cleanly for non-root `appuser` and binding `0.0.0.0:$PORT`.

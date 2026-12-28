@@ -261,6 +261,9 @@ class PphService:
         self._cooldowns = HostCooldownTracker(cooldown_seconds=120)
         self._fetcher = fetcher
 
+    def target_countries(self, country_filter: str) -> set[str]:
+        return self._target_countries(country_filter)
+
     def _target_countries(self, country_filter: str) -> set[str]:
         configured = tuple(self._settings.pph_countries) or ("United Kingdom", "United States")
         if country_filter == "uk":
@@ -686,6 +689,9 @@ class PphService:
             f"Estimated approach: fixed milestones aligned with {budget}, clean source handover, "
             f"and direct communication throughout.\n\n{question}\n\nBest,\n{signature}"
         )
+
+    def persist_listings(self, listings: list[ProjectListingDTO], signature: str) -> tuple[int, int, int]:
+        return self._persist_listings(listings, signature)
 
     def _persist_listings(self, listings: list[ProjectListingDTO], signature: str) -> tuple[int, int, int]:
         deduped = {item.project_url: item for item in listings if item.project_url}

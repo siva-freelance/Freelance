@@ -2,21 +2,24 @@
 
 from concurrent.futures import ThreadPoolExecutor, as_completed
 import contextvars
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import http.client
 import json
 import logging
 import re
 from typing import Any, Callable, Literal
 from urllib.error import HTTPError, URLError
-from urllib.parse import urlencode
+from urllib.parse import urlencode, urljoin, urlparse
+
+from pydantic import ValidationError
 
 from app.config.settings import Settings
-from app.models.dtos import is_safe_http_url
+from app.models.dtos import ProjectListingDTO, is_safe_http_url
 from app.models.repositories import LeadRepository, PlaybookRepository
 from app.services.correlation import log_event
-from app.services.http_client import HostCooldownTracker, safe_http_request
+from app.services.http_client import HostCooldownTracker, is_public_http_url, safe_http_request
 from app.services.outreach_service import validate_recipient
+from app.services.pph_service import FULL_TIME_TERMS, check_listing_eligibility, country_in_listing
 
 logger = logging.getLogger("freelance_mvc")
 
@@ -57,6 +60,11 @@ GEOAPIFY_CATEGORIES: dict[str, str] = {
 KNOWN_INDIA_CITIES = {"chennai", "mumbai", "bengaluru", "bangalore", "hyderabad", "pune", "delhi", "kolkata"}
 
 PLACEHOLDER_EMAIL_DOMAINS = {"example.com", "example.org", "example.net", "wixpress.com", "sentry.io"}
+IGNORED_EMAIL_PREFIXES = ("noreply", "no-reply", "donotreply", "do-not-reply", "mailer-daemon")
+IGNORED_DOMAIN_SUFFIXES = (
+    ".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico",
+    ".woff", ".woff2", ".css", ".js", ".json", ".xml", ".pdf", ".min",
+)
 
 
 def _slugify(value: str) -> str:
@@ -79,17 +87,77 @@ def _sanitize_no_price(text: str) -> str:
 
 
 def _extract_public_email(raw_text: str) -> str:
-    """Extract first valid public contact email from mailto links or visible contact snippets."""
-    candidates = re.findall(r"mailto:([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})", raw_text, re.IGNORECASE)
-    for addr in candidates:
+    """Extract first valid public contact email from mailto links or visible contact text."""
+    clean_html = re.sub(r"<(script|style)\b[^>]*>[\s\S]*?</\1>", " ", raw_text, flags=re.IGNORECASE)
+    mailto_candidates = re.findall(r"mailto:([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})", clean_html, re.IGNORECASE)
+    text_candidates = re.findall(r"\b([A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,})\b", clean_html)
+    for addr in [*mailto_candidates, *text_candidates]:
         low = addr.strip().lower()
-        domain = low.split("@", 1)[-1]
-        if domain in PLACEHOLDER_EMAIL_DOMAINS or domain.endswith((".png", ".jpg", ".svg")):
+        local, domain = low.split("@", 1)
+        if any(local == p or local.startswith(f"{p}+") for p in IGNORED_EMAIL_PREFIXES):
+            continue
+        if any(domain == d or domain.endswith(f".{d}") for d in PLACEHOLDER_EMAIL_DOMAINS):
+            continue
+        if domain.endswith(IGNORED_DOMAIN_SUFFIXES):
             continue
         ok, _ = validate_recipient(low)
         if ok:
             return low
     return ""
+
+
+def _origin_tuple(url: str) -> tuple[str, str, int]:
+    p = urlparse(url)
+    scheme = p.scheme.lower()
+    host = (p.hostname or "").lower()
+    port = p.port or (443 if scheme == "https" else 80)
+    return scheme, host, port
+
+
+def _find_contact_subpage_url(base_url: str, html_body: str) -> str:
+    """Pick one safe strictly same-origin <a> contact/about subpage URL when homepage lacks an email."""
+    base_origin = _origin_tuple(base_url)
+    base_doc = base_url.split("#", 1)[0].rstrip("/")
+    if not base_origin[1]:
+        return ""
+    anchor_hrefs = re.findall(r"<a\b[^>]*\bhref\s*=\s*[\"']([^\"']+)[\"']", html_body, re.IGNORECASE)
+    for priority_token in ("contact", "about", "connect"):
+        for raw_href in anchor_hrefs:
+            href_clean = raw_href.strip()
+            if not href_clean or href_clean.startswith("#") or priority_token not in href_clean.lower():
+                continue
+            resolved = urljoin(base_url, href_clean)
+            if resolved.split("#", 1)[0].rstrip("/") == base_doc:
+                continue
+            if urlparse(resolved).path.lower().endswith(IGNORED_DOMAIN_SUFFIXES):
+                continue
+            if not is_public_http_url(resolved, resolve_dns=False):
+                continue
+            if _origin_tuple(resolved) == base_origin:
+                return resolved
+    return ""
+
+
+def _merge_preserved_lead_fields(new_doc: dict[str, Any], prev: dict[str, Any] | None) -> dict[str, Any]:
+    """Preserve previously verified emails and existing drafts/workflow state across re-discovery cycles."""
+    if not prev:
+        return new_doc
+    merged = dict(new_doc)
+    prev_email = str(prev.get("email") or "").strip()
+    if not merged.get("email") and prev_email:
+        merged["email"] = prev_email
+        merged["email_status"] = str(prev.get("email_status") or "Email Found")
+        merged["channel"] = str(prev.get("channel") or "Email")
+    if not merged.get("phone_or_social") and prev.get("phone_or_social"):
+        merged["phone_or_social"] = str(prev["phone_or_social"])
+    has_prev_draft = bool(isinstance(prev.get("email_body"), str) and prev["email_body"].strip())
+    if prev.get("status", "Not Sent") != "Not Sent" or has_prev_draft:
+        merged["email_subject"] = str(prev.get("email_subject") or "")
+        merged["email_body"] = str(prev.get("email_body") or "")
+        merged["message_ready"] = str(prev.get("message_ready") or ("Y" if merged["email_body"] else "N"))
+        if prev.get("offer_anchor"):
+            merged["offer_anchor"] = str(prev["offer_anchor"])
+    return merged
 
 
 def _clamp_under_80_words(body: str) -> str:
@@ -360,6 +428,14 @@ class BusinessSearchService:
                 "Can streamline appointment/lead capture automation",
             ]
         found_email = existing_email or _extract_public_email(body)
+        if not found_email:
+            contact_url = _find_contact_subpage_url(website_url, body)
+            if contact_url:
+                try:
+                    sub_body = self._request(contact_url, min(5, self._settings.network_timeout_seconds), max_attempts=1)
+                    found_email = _extract_public_email(sub_body)
+                except (HTTPError, URLError, http.client.HTTPException, TimeoutError, OSError, ValueError, RuntimeError):
+                    pass
         ease_score = 72 + min(len(problems) * 6, 20)
         return "verified", problems[:2], ease_score, found_email
 
@@ -433,7 +509,7 @@ class BusinessSearchService:
         service: str,
     ) -> int:
         """Generate tailored template emails in MongoDB for any Not Sent leads lacking a subject/body."""
-        pending_leads = self._leads.list_leads(status="Not Sent", limit=300)
+        pending_leads = self._leads.list_leads(status="Not Sent", limit=1000)
         updates: list[dict[str, Any]] = []
         now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
 
@@ -654,25 +730,9 @@ class BusinessSearchService:
             final_items.append(final_item)
 
             if item["lead_key"] not in existing_keys:
-                prev = stored_by_key.get(item["lead_key"]) or {}
-                prev_email = str(prev.get("email") or "").strip()
-                email_addr = item["email"] or prev_email
-                email_status = (
-                    "Email Found (Website/OSM)"
-                    if item["email"]
-                    else (str(prev.get("email_status") or "Email Found") if prev_email else "No Public Email Found")
-                )
-                keep_prev_template = bool(
-                    prev
-                    and (
-                        prev.get("status", "Not Sent") != "Not Sent"
-                        or (isinstance(prev.get("email_body"), str) and prev["email_body"].strip())
-                    )
-                )
-                eff_subj = str(prev.get("email_subject") or "") if keep_prev_template else subj
-                eff_body = str(prev.get("email_body") or "") if keep_prev_template else body
-                eff_ready = str(prev.get("message_ready") or ("Y" if eff_body else "N")) if keep_prev_template else ready
-                docs_to_persist.append({
+                prev = stored_by_key.get(item["lead_key"])
+                email_status = "Email Found (Website/OSM)" if item["email"] else "No Public Email Found"
+                docs_to_persist.append(_merge_preserved_lead_fields({
                     "lead_key": item["lead_key"],
                     "batch": batch_slug,
                     "segment": f"Agent.md Local SMB ({city})",
@@ -680,21 +740,21 @@ class BusinessSearchService:
                     "name": item["name"],
                     "location": city,
                     "category": item["category"],
-                    "channel": "Email" if email_addr else "Phone / Website",
-                    "email": email_addr,
+                    "channel": "Email" if item["email"] else "Phone / Website",
+                    "email": item["email"],
                     "email_status": email_status,
-                    "phone_or_social": item["phone_or_social"] or str(prev.get("phone_or_social") or ""),
+                    "phone_or_social": item["phone_or_social"],
                     "website_or_link": item["website_or_link"],
                     "problems": item["problems"],
-                    "message_ready": eff_ready,
-                    "email_subject": eff_subj,
-                    "email_body": eff_body,
+                    "message_ready": ready,
+                    "email_subject": subj,
+                    "email_body": body,
                     "offer_anchor": offer,
                     "status": "Not Sent",
                     "next_step": next_step,
                     "raw_source": f"GET /api/search ({item['source']})",
                     "imported_at": now_iso,
-                })
+                }, prev))
 
         persisted = 0
         if persist and docs_to_persist:
@@ -756,13 +816,249 @@ class BusinessSearchService:
             "warnings": warnings,
         }
 
+    def _select_city_category_pairs(self, *, full_rotation: bool = False) -> list[tuple[str, str]]:
+        """Pick rotating (city, business_type) slice via persistent playbook cursor so 24/7 cycles span all hubs."""
+        cities = list(self._settings.search_cities) or ["Chennai", "Bengaluru"]
+        btypes = list(self._settings.search_business_types) or ["clinics"]
+        all_pairs = [(city, btype) for city in cities for btype in btypes]
+        slice_size = max(1, int(getattr(self._settings, "search_pairs_per_cycle", 4)))
+        if full_rotation or len(all_pairs) <= slice_size:
+            return all_pairs
+
+        offset = 0
+        try:
+            for pb in self._playbooks.list_all():
+                if pb.get("playbook_key") == "agent_search_cursor":
+                    for row in pb.get("rows") or []:
+                        if len(row) >= 2 and row[0] == "cursor":
+                            offset = int(row[1]) % len(all_pairs)
+                            break
+                    break
+        except (ValueError, TypeError):
+            offset = 0
+
+        selected = [all_pairs[(offset + i) % len(all_pairs)] for i in range(slice_size)]
+        next_offset = (offset + slice_size) % len(all_pairs)
+        self._playbooks.upsert_one({
+            "playbook_key": "agent_search_cursor",
+            "source": "Agent.md Rotating Maps Cursor",
+            "sheet": "Rotation State",
+            "rows": [["cursor", str(next_offset)], ["total_pairs", str(len(all_pairs))]],
+            "imported_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        })
+        return selected
+
+    def discover_open_clients(self, pph_service: Any) -> dict[str, Any]:
+        """Query keyless open feeds & US clinic directory without breaking SOURCE_CATALOG 16 parity."""
+        warnings: list[str] = []
+        open_proposals: list[ProjectListingDTO] = []
+        open_leads: list[dict[str, Any]] = []
+        now_dt = datetime.now(timezone.utc)
+        now_iso = now_dt.isoformat(timespec="seconds")
+        cutoff = now_dt - timedelta(days=self._settings.pph_default_days)
+        countries = pph_service.target_countries("both")
+
+        # 1. Remotive public remote software jobs (strictly freelance/contract UK/US)
+        try:
+            raw_rem = self._request(self._settings.remotive_api_url, min(15, self._settings.network_timeout_seconds), max_attempts=1)
+            for job in (json.loads(raw_rem).get("jobs") or [])[:40]:
+                url = str(job.get("url") or "").strip()
+                title = str(job.get("title") or "").strip()
+                if not title or not is_safe_http_url(url):
+                    continue
+                jtype = str(job.get("job_type") or "").lower().replace("_", " ")
+                raw_desc = str(job.get("description") or "")
+                clean_desc = re.sub(r"\s+", " ", re.sub(r"<[^>]*>", " ", raw_desc)).strip()
+                loc = str(job.get("candidate_required_location") or "")
+                if FULL_TIME_TERMS.search(f"{jtype} {title} {clean_desc}"):
+                    continue
+                if "contract" not in jtype and "freelance" not in jtype and not re.search(r"\b(?:contract|freelance|consultant)\b", f"{title} {clean_desc}", re.IGNORECASE):
+                    continue
+                country = country_in_listing(f"{loc} {title} {clean_desc}")
+                if not country:
+                    continue
+                try:
+                    dto = ProjectListingDTO(
+                        source="Remotive",
+                        country=country,
+                        city=loc,
+                        title=title,
+                        project_type="contract" if "contract" in jtype or "freelance" not in jtype else "freelance",
+                        budget=str(job.get("salary") or ""),
+                        posted_at=str(job.get("publication_date") or now_iso),
+                        project_url=url,
+                        description=clean_desc[:4000],
+                    )
+                except ValidationError:
+                    continue
+                if check_listing_eligibility(dto, countries, cutoff)[0]:
+                    open_proposals.append(dto)
+        except (HTTPError, URLError, http.client.HTTPException, TimeoutError, OSError, ValueError, RuntimeError) as exc:
+            warnings.append(f"Remotive feed skipped ({type(exc).__name__}).")
+
+        # 2. Arbeitnow public job board JSON (strictly freelance/contract UK/US)
+        try:
+            raw_arb = self._request(self._settings.arbeitnow_api_url, min(15, self._settings.network_timeout_seconds), max_attempts=1)
+            for row in (json.loads(raw_arb).get("data") or [])[:50]:
+                url = str(row.get("url") or "").strip()
+                title = str(row.get("title") or "").strip()
+                if not title or not is_safe_http_url(url):
+                    continue
+                jtypes = " ".join(str(x) for x in (row.get("job_types") or []))
+                tags = " ".join(str(x) for x in (row.get("tags") or []))
+                clean_desc = re.sub(r"\s+", " ", re.sub(r"<[^>]*>", " ", str(row.get("description") or ""))).strip()
+                if FULL_TIME_TERMS.search(f"{title} {jtypes} {clean_desc}"):
+                    continue
+                if not re.search(r"\b(?:contract|freelance|consultant)\b", f"{title} {jtypes} {tags} {clean_desc}", re.IGNORECASE):
+                    continue
+                ts = row.get("created_at")
+                posted_at = (
+                    datetime.fromtimestamp(float(ts), tz=timezone.utc).isoformat(timespec="seconds")
+                    if isinstance(ts, (int, float))
+                    else now_iso
+                )
+                loc = str(row.get("location") or "")
+                country = country_in_listing(f"{loc} {title} {clean_desc}")
+                if not country:
+                    continue
+                try:
+                    dto = ProjectListingDTO(
+                        source="Arbeitnow",
+                        country=country,
+                        city=loc,
+                        title=title,
+                        project_type="freelance",
+                        posted_at=posted_at,
+                        project_url=url,
+                        description=clean_desc[:4000],
+                    )
+                except ValidationError:
+                    continue
+                if check_listing_eligibility(dto, countries, cutoff)[0]:
+                    open_proposals.append(dto)
+        except (HTTPError, URLError, http.client.HTTPException, TimeoutError, OSError, ValueError, RuntimeError) as exc:
+            warnings.append(f"Arbeitnow feed skipped ({type(exc).__name__}).")
+
+        # 3. Hacker News Algolia freelance/Ask-HN story leads
+        try:
+            raw_hn = self._request(self._settings.hn_algolia_url, min(12, self._settings.network_timeout_seconds), max_attempts=1)
+            for idx, hit in enumerate((json.loads(raw_hn).get("hits") or [])[:15], 1):
+                obj_id = str(hit.get("objectID") or "").strip()
+                title = str(hit.get("title") or "").strip()
+                if not obj_id or not title:
+                    continue
+                raw_url = str(hit.get("url") or "").strip() or f"https://news.ycombinator.com/item?id={obj_id}"
+                safe_url = raw_url if is_safe_http_url(raw_url) else f"https://news.ycombinator.com/item?id={obj_id}"
+                open_leads.append({
+                    "lead_key": f"source_catalog_hn:{obj_id}",
+                    "batch": "source_catalog_hn",
+                    "segment": "Foreign / Startup Discovery",
+                    "rank": idx,
+                    "name": title[:120],
+                    "location": "Remote / US",
+                    "category": "Hacker News",
+                    "channel": "Website / HN Thread",
+                    "email": "",
+                    "email_status": "Website Contact / HN Author",
+                    "phone_or_social": str(hit.get("author") or ""),
+                    "website_or_link": safe_url,
+                    "problems": [title[:140]],
+                    "message_ready": "N",
+                    "email_subject": "",
+                    "email_body": "",
+                    "offer_anchor": "$35/hr or $350–700 trial",
+                    "status": "Not Sent",
+                    "next_step": "Review HN thread / founder site and send tailored intro",
+                    "raw_source": "Hacker News Algolia",
+                    "imported_at": now_iso,
+                })
+        except (HTTPError, URLError, http.client.HTTPException, TimeoutError, OSError, ValueError, RuntimeError) as exc:
+            warnings.append(f"HN Algolia feed skipped ({type(exc).__name__}).")
+
+        # 4. US CMS NPI Registry (open federal dental/clinic directory)
+        try:
+            raw_npi = self._request(self._settings.npi_registry_url, min(12, self._settings.network_timeout_seconds), max_attempts=1)
+            for idx, rec in enumerate((json.loads(raw_npi).get("results") or [])[:15], 1):
+                npi_num = str(rec.get("number") or "").strip()
+                basic = rec.get("basic") or {}
+                org_name = str(basic.get("organization_name") or "").strip()
+                if not org_name:
+                    org_name = " ".join(
+                        str(basic.get(k) or "").strip() for k in ("first_name", "last_name")
+                    ).strip()
+                if not npi_num or not org_name:
+                    continue
+                locs = rec.get("addresses") or []
+                loc_addr = next((a for a in locs if a.get("address_purpose") == "LOCATION"), locs[0] if locs else {})
+                city_str = str(loc_addr.get("city") or "").title()
+                state_str = str(loc_addr.get("state") or "")
+                location_label = ", ".join(p for p in (city_str, state_str) if p) or "United States"
+                taxonomies = rec.get("taxonomies") or []
+                cat_desc = str((taxonomies[0] if taxonomies else {}).get("desc") or "Clinic / Dental")
+                open_leads.append({
+                    "lead_key": f"npi_clinic:{npi_num}",
+                    "batch": "npi_us_clinics",
+                    "segment": "US Dental & Clinic Directory",
+                    "rank": idx,
+                    "name": org_name,
+                    "location": location_label,
+                    "category": cat_desc,
+                    "channel": "Phone / Clinic Website Lookup",
+                    "email": "",
+                    "email_status": "Phone Listed (Verify Website)",
+                    "phone_or_social": str(loc_addr.get("telephone_number") or ""),
+                    "website_or_link": f"https://npiregistry.cms.hhs.gov/provider-view/{npi_num}",
+                    "problems": ["No standalone online booking URL listed in federal clinic directory"],
+                    "message_ready": "N",
+                    "email_subject": "",
+                    "email_body": "",
+                    "offer_anchor": "landing page in 5 days",
+                    "status": "Not Sent",
+                    "next_step": "Verify clinic website/email and send tailored booking demo",
+                    "raw_source": "US CMS NPI Registry API",
+                    "imported_at": now_iso,
+                })
+        except (HTTPError, URLError, http.client.HTTPException, TimeoutError, OSError, ValueError, RuntimeError) as exc:
+            warnings.append(f"CMS NPI directory skipped ({type(exc).__name__}).")
+
+        open_high = open_medium = open_skipped = open_proposals_saved = 0
+        if open_proposals:
+            open_high, open_medium, open_skipped = pph_service.persist_listings(
+                open_proposals,
+                self._settings.default_signature,
+            )
+            open_proposals_saved = len({p.project_url for p in open_proposals})
+
+        open_leads_saved = 0
+        if open_leads:
+            stored_by_key = {
+                str(d["lead_key"]): d
+                for d in self._leads.list_leads(limit=1000)
+                if d.get("lead_key")
+            }
+            merged_leads = [
+                _merge_preserved_lead_fields(doc, stored_by_key.get(doc["lead_key"]))
+                for doc in open_leads
+            ]
+            open_leads_saved = self._leads.upsert_many(merged_leads)
+
+        return {
+            "open_proposals_saved": open_proposals_saved,
+            "open_high": open_high,
+            "open_medium": open_medium,
+            "open_skipped": open_skipped,
+            "open_leads_saved": open_leads_saved,
+            "warnings": warnings,
+        }
+
     def run_unified_search(
         self,
         *,
         pph_service: Any,
         md_sync_service: Any,
+        full_rotation: bool = False,
     ) -> dict[str, Any]:
-        """Parameter-free GET /api/search: discover leads from all sources + MD + local OSM, save to DB, and generate template emails."""
+        """Parameter-free GET /api/search: discover leads from all sources + MD + open client lists + rotating OSM, save to DB, and generate template emails."""
         all_res = pph_service.search_all_sources(
             country="both",
             days=self._settings.pph_default_days,
@@ -770,43 +1066,41 @@ class BusinessSearchService:
             md_sync_fn=md_sync_service.sync_all,
         )
 
+        open_res = self.discover_open_clients(pph_service)
         local_discovered = 0
         local_persisted = 0
         agent_runs: list[dict[str, Any]] = []
-        warnings: list[str] = []
+        warnings: list[str] = list(open_res["warnings"])
 
-        cities = list(self._settings.search_cities) or ["Chennai", "Bengaluru"]
-        btypes = list(self._settings.search_business_types) or ["clinics"]
-        for city in cities:
-            for btype in btypes:
-                run = self.run_agent_workflow(
-                    city=city,
-                    business_type=btype,
-                    service=self._settings.search_service,
-                    offer=self._settings.search_offer,
-                    proof="none yet",
-                    limit=self._settings.search_limit_per_city,
-                    writer_top_n=self._settings.search_limit_per_city,
-                    source_mode="auto",
-                    persist=True,
-                )
-                local_discovered += len(run["items"])
-                local_persisted += run["persisted_to_db"]
-                warnings.extend(run["warnings"])
-                agent_runs.append({
-                    "city": city,
-                    "business_type": btype,
-                    "provider_used": run["provider_used"],
-                    "discovered": len(run["items"]),
-                    "saved": run["persisted_to_db"],
-                })
+        for city, btype in self._select_city_category_pairs(full_rotation=full_rotation):
+            run = self.run_agent_workflow(
+                city=city,
+                business_type=btype,
+                service=self._settings.search_service,
+                offer=self._settings.search_offer,
+                proof="none yet",
+                limit=self._settings.search_limit_per_city,
+                writer_top_n=self._settings.search_limit_per_city,
+                source_mode="auto",
+                persist=True,
+            )
+            local_discovered += len(run["items"])
+            local_persisted += run["persisted_to_db"]
+            warnings.extend(run["warnings"])
+            agent_runs.append({
+                "city": city,
+                "business_type": btype,
+                "provider_used": run["provider_used"],
+                "discovered": len(run["items"]),
+                "saved": run["persisted_to_db"],
+            })
 
         templates_generated = self.fill_missing_email_templates(
             offer=self._settings.search_offer,
             service=self._settings.search_service,
         )
 
-        saved_leads = self._leads.list_leads(limit=300)
+        saved_leads = self._leads.list_leads(limit=500)
         emailable_ready = sum(
             1
             for doc in saved_leads
@@ -819,25 +1113,26 @@ class BusinessSearchService:
         log_event(
             logger,
             "unified_search_completed",
-            proposals_saved=all_res["scanned_eligible"],
+            proposals_saved=all_res["scanned_eligible"] + open_res["open_proposals_saved"],
             local_discovered=local_discovered,
+            open_leads_saved=open_res["open_leads_saved"],
             templates_generated=templates_generated,
             emailable_ready=emailable_ready,
         )
         return {
             "catalog_total": all_res["catalog_total"],
-            "proposals_saved": all_res["scanned_eligible"],
-            "proposals_high": all_res["proposals_high"],
-            "proposals_medium": all_res["proposals_medium"],
-            "proposals_skipped": all_res["proposals_skipped"],
+            "proposals_saved": all_res["scanned_eligible"] + open_res["open_proposals_saved"],
+            "proposals_high": all_res["proposals_high"] + open_res["open_high"],
+            "proposals_medium": all_res["proposals_medium"] + open_res["open_medium"],
+            "proposals_skipped": all_res["proposals_skipped"] + open_res["open_skipped"],
             "manual_files_loaded": all_res["manual_files_loaded"],
             "local_leads_discovered": local_discovered,
-            "total_leads_saved": int(all_res["manual_leads_imported"]) + local_persisted,
+            "total_leads_saved": int(all_res["manual_leads_imported"]) + int(open_res["open_leads_saved"]) + local_persisted,
             "templates_generated": templates_generated,
             "emailable_ready_count": emailable_ready,
             "sources": all_res["sources"],
-            "agent_summary": {"runs": agent_runs},
+            "agent_summary": {"runs": agent_runs, "open_directory_leads_saved": open_res["open_leads_saved"]},
             "leads": saved_leads,
-            "proposals": all_res["proposals"],
+            "proposals": pph_service.list_proposals(limit=100),
             "warnings": warnings,
         }

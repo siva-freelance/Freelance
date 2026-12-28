@@ -7,7 +7,7 @@ from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.templating import Jinja2Templates
 from pymongo.errors import PyMongoError
 
-from app.config.settings import Settings
+from app.config.settings import ROOT_DIR, Settings
 from app.controllers.deps import get_mongo_dep, get_settings_dep
 from app.models.database import MongoManager
 from app.models.repositories import (
@@ -29,7 +29,7 @@ from app.views.serializers import (
 )
 
 TEMPLATES_DIR = Path(__file__).resolve().parent.parent / "views" / "templates"
-FRONTEND_DIST_DIR = Path(__file__).resolve().parent.parent.parent / "frontend" / "dist" / "freelance-ui" / "browser"
+FRONTEND_DIST_DIR = ROOT_DIR / "frontend" / "dist" / "freelance-ui" / "browser"
 templates = Jinja2Templates(directory=str(TEMPLATES_DIR))
 
 router = APIRouter(include_in_schema=False)
