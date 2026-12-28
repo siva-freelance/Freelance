@@ -687,7 +687,7 @@ class PphService:
         return (
             f"Hi,\n\nI read through your brief for \"{listing.title}\". {approach}\n\n"
             f"Estimated approach: fixed milestones aligned with {budget}, clean source handover, "
-            f"and direct communication throughout.\n\n{question}\n\nBest,\n{signature}"
+            f"and direct communication throughout.\n\n{question}\n\nRegards,\n{signature}"
         )
 
     def persist_listings(self, listings: list[ProjectListingDTO], signature: str) -> tuple[int, int, int]:

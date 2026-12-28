@@ -50,6 +50,19 @@ def _slugify_key(value: str) -> str:
     return slug or "lead"
 
 
+def _format_email_body(body: str, signature: str) -> str:
+    """Replace legacy signature placeholders with the standard Regards closing."""
+    sig = signature.strip() or "Siva"
+    cleaned = body.strip()
+    legacy_closing = re.compile(
+        rf"(?:\s*[—–-]\s*\[Your Name\]|\s*(?:Best|Regards),\s*(?:\[Your Name\]|{re.escape(sig)}))\s*$",
+        re.IGNORECASE,
+    )
+    cleaned = legacy_closing.sub("", cleaned).rstrip()
+    cleaned = re.sub(r"\s*\[Your Name\]\s*$", "", cleaned).rstrip()
+    return f"{cleaned}\n\nRegards,\n{sig}".lstrip()
+
+
 def _build_email_message(sender: str, recipient: str, subject: str, body: str, message_id: str) -> EmailMessage:
     if "\r" in subject or "\n" in subject:
         raise ValueError("Email subject cannot contain CR or LF characters.")
@@ -240,7 +253,7 @@ class OutreachService:
 
         fields: dict[str, Any] = {
             "email_subject": payload.email_subject,
-            "email_body": payload.email_body,
+            "email_body": _format_email_body(payload.email_body, self._settings.default_signature),
             "message_ready": "Y",
             "template_edited_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }
@@ -323,7 +336,7 @@ class OutreachService:
 
         if not eligible or dry_run:
             for doc in eligible:
-                body = (doc.get("email_body") or "").replace("[Your Name]", sig).strip()
+                body = _format_email_body(str(doc.get("email_body") or ""), sig)
                 items.append({
                     "lead_key": doc["lead_key"],
                     "business": doc.get("name", ""),
@@ -351,7 +364,7 @@ class OutreachService:
                 lead_key = doc["lead_key"]
                 recipient = (doc.get("email") or "").strip()
                 subject = (doc.get("email_subject") or "").strip()
-                body = (doc.get("email_body") or "").replace("[Your Name]", sig).strip()
+                body = _format_email_body(str(doc.get("email_body") or ""), sig)
                 message_id = make_msgid()
                 msg = _build_email_message(address, recipient, subject, body, message_id)
 
@@ -490,7 +503,7 @@ class OutreachService:
 
         recipient = str(lead.get("email") or "").strip()
         subject = str(lead.get("email_subject") or "").strip()
-        body = str(lead.get("email_body") or "").replace("[Your Name]", sig).strip()
+        body = _format_email_body(str(lead.get("email_body") or ""), sig)
         if not subject or not body:
             raise ValueError("Lead must have a saved email subject and body before sending.")
         ok, reason = validate_recipient(recipient, str(lead.get("email_status") or ""))

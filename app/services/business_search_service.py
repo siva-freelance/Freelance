@@ -160,12 +160,17 @@ def _merge_preserved_lead_fields(new_doc: dict[str, Any], prev: dict[str, Any] |
     return merged
 
 
-def _clamp_under_80_words(body: str) -> str:
+def _clamp_under_80_words(body: str, signature: str) -> str:
+    signature = signature.strip() or "Siva"
+    closing = f"\n\nRegards,\n{signature}"
+    max_body_words = 79 - len(f"Regards {signature}".split())
     words = body.split()
-    if len(words) < 80:
-        return body
-    trimmed = " ".join(words[:70]).rstrip(",;:-.")
-    return f"{trimmed}. Open to seeing a quick demo?"
+    if len(words) > max_body_words:
+        call_to_action = "Open to seeing a quick demo?"
+        body_word_limit = max_body_words - len(call_to_action.split())
+        trimmed = " ".join(words[:body_word_limit]).rstrip(",;:-.?!")
+        body = f"{trimmed}. {call_to_action}"
+    return f"{body.rstrip()}{closing}"
 
 
 def _build_closer_rows(offer: str) -> list[list[str]]:
@@ -449,6 +454,7 @@ class BusinessSearchService:
         problem: str,
         offer_short: str,
         service: str,
+        signature: str = "Siva",
     ) -> tuple[str, str, int]:
         """Generate distinct <80-word outreach message obeying every Agent.md rule."""
         clean_prob = problem.replace(" — UNVERIFIED", "").strip().rstrip(".").lower()
@@ -499,7 +505,7 @@ class BusinessSearchService:
                 "Should I send over a short working demo to look at?"
             )
 
-        body = _clamp_under_80_words(body)
+        body = _clamp_under_80_words(body, signature)
         return subject, body, len(body.split())
 
     def fill_missing_email_templates(
@@ -538,6 +544,7 @@ class BusinessSearchService:
                 problem=first_problem,
                 offer_short=offer,
                 service=service,
+                signature=self._settings.default_signature,
             )
             updated_doc = dict(doc)
             updated_doc.update({
@@ -692,6 +699,7 @@ class BusinessSearchService:
                     problem=item["problems"][0] if item["problems"] else "missing booking flow",
                     offer_short=offer,
                     service=service,
+                    signature=self._settings.default_signature,
                 )
                 ready = "Y"
                 next_step = (

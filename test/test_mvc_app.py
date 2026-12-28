@@ -39,6 +39,7 @@ from app.models.dtos import (
     LocalLeadGenCreateDTO,
     ManualProjectItemDTO,
     ManualProjectsImportRequestDTO,
+    ProjectListingDTO,
 )
 import app.models.schemas as schemas_module
 from app.services.business_search_service import BusinessSearchService
@@ -586,6 +587,31 @@ def test_validate_recipient_null_safe_serializers_and_xss_guardrails():
     assert sent["reply_from"] == "" and sent["batch"] == ""
 
 
+def test_generated_email_templates_use_regards_siva_signature():
+    _, local_body, word_count = BusinessSearchService.draft_writer_message(
+        index=0,
+        name="Sample Clinic",
+        city="Chennai",
+        category="clinic",
+        problem="there is no online booking",
+        offer_short="landing page in 5 days, ₹8,000–15,000",
+        service="websites and automation",
+        signature="Siva",
+    )
+    assert local_body.endswith("Regards,\nSiva")
+    assert word_count < 80
+
+    project = ProjectListingDTO(
+        source="PeoplePerHour",
+        country="United Kingdom",
+        title="Build a booking website",
+        project_url="https://example.test/project/booking",
+        description="Build a booking flow.",
+    )
+    proposal = PphService.score_and_draft(project, "Siva")
+    assert proposal["proposal_body"].endswith("Regards,\nSiva")
+
+
 def test_md_sync_parses_batch2_and_ai_startups_linear_without_redos():
     with TemporaryDirectory() as td:
         md_dir = Path(td)
@@ -719,6 +745,7 @@ def test_outreach_atomic_send_batched_followups_and_smtp_rollback():
 
     with TemporaryDirectory() as td:
         lead_repo = InMemoryLeadRepo()
+        lead_repo.rows["local_smb_batch2:1"]["email_body"] = "Hi team, test draft.\n\n— [Your Name]"
         sent_repo = InMemorySentRepo()
         naive_old = (datetime.now(timezone.utc) - timedelta(days=5)).replace(tzinfo=None).isoformat()
         for i in range(4):
@@ -783,6 +810,7 @@ def test_outreach_atomic_send_batched_followups_and_smtp_rollback():
 
         sent = good_svc.send_search_leads(approved=True)
         assert sent["sent_count"] == 1
+        assert smtp.sent[0].get_content().rstrip().endswith("Regards,\nSiva")
         assert lead_repo.get_by_key("local_smb_batch2:1")["status"] == "Sent"
 
         rep_res = good_svc.check_replies()
