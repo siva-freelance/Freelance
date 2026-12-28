@@ -1,0 +1,8 @@
+.env
+*.sqlite3
+*.pyc
+__pycache__/
+*.xlsx
+*.csv
+mdFiles/**
+.vscode/**
