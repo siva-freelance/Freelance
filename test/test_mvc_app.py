@@ -490,6 +490,35 @@ def test_database_unavailable_error_is_pymongo_error():
         assert isinstance(exc_info.value, PyMongoError)
 
 
+def test_mongo_manager_passes_certifi_tls_for_srv_uri(monkeypatch):
+    import certifi
+    import app.models.database as db_mod
+
+    captured: list[tuple[str, dict]] = []
+
+    class _FakeClient:
+        def __getitem__(self, name):
+            return {"db": name}
+
+        def close(self):
+            pass
+
+    def fake_mongo_client(uri, **kwargs):
+        captured.append((uri, kwargs))
+        return _FakeClient()
+
+    monkeypatch.setattr(db_mod, "MongoClient", fake_mongo_client)
+
+    with TemporaryDirectory() as td:
+        srv_mgr = MongoManager(_test_settings(Path(td), mongo_uri="mongodb+srv://u:p@cluster.mongodb.net/test"))
+        srv_mgr.connect()
+        local_mgr = MongoManager(_test_settings(Path(td), mongo_uri="mongodb://u:p@localhost:27017/test"))
+        local_mgr.connect()
+
+    assert captured[0][1].get("tlsCAFile") == certifi.where()
+    assert "tlsCAFile" not in captured[1][1]
+
+
 def test_validate_recipient_null_safe_serializers_and_xss_guardrails():
     assert validate_recipient("ok@example.com")[0] is True
     assert validate_recipient("dl.compliance@jadeglobal.com")[0] is False
@@ -1484,3 +1513,80 @@ def test_render_entrypoint_staging_and_deploy_files(monkeypatch):
     assert "dockerfilePath: ./Dockerfile" in render_yaml
     assert "healthCheckPath: /health" in render_yaml
     assert "ENABLE_BACKGROUND_SEARCH" in render_yaml
+
+
+def test_edit_lead_mail_template_endpoint_and_validation():
+    with TemporaryDirectory() as td:
+        tmp = Path(td)
+        lead_repo = InMemoryLeadRepo()
+        pph_repo = InMemoryPphRepo()
+        sent_repo = InMemorySentRepo()
+        playbook_repo = InMemoryPlaybookRepo()
+        outreach_service = OutreachService(
+            settings=_test_settings(tmp),
+            lead_repo=lead_repo,
+            sent_repo=sent_repo,
+            smtp_factory=lambda: _TestSmtp(),
+        )
+        pph_svc = PphService(settings=_test_settings(tmp), repo=pph_repo, fetcher=lambda *_a, **_kw: (_ for _ in ()).throw(TimeoutError("skip")), lead_repo=lead_repo)
+        biz_svc = BusinessSearchService(settings=_test_settings(tmp), lead_repo=lead_repo, playbook_repo=playbook_repo, http_fn=lambda *_a, **_kw: (_ for _ in ()).throw(TimeoutError("skip")))
+
+        app = create_app(settings=_test_settings(tmp), mongo_manager=FakeMongoManager(healthy=True))
+        app.dependency_overrides[get_lead_repo] = lambda: lead_repo
+        app.dependency_overrides[get_sent_repo] = lambda: sent_repo
+        app.dependency_overrides[get_playbook_repo] = lambda: playbook_repo
+        app.dependency_overrides[get_outreach_service] = lambda: outreach_service
+        app.dependency_overrides[get_pph_service] = lambda: pph_svc
+        app.dependency_overrides[get_md_sync_service] = lambda: MdSyncService(md_dir=tmp / "no_md", lead_repo=lead_repo)
+        app.dependency_overrides[get_business_search_service] = lambda: biz_svc
+
+        with TestClient(app) as client:
+            # 1. Valid PATCH updates template subject, body, and recipient email cleanly
+            res = client.patch(
+                "/api/leads/local_smb_batch2:1/template",
+                json={
+                    "email": "owner@crestlinedental.in",
+                    "email_subject": "Updated mobile booking mockup for Crestline",
+                    "email_body": "Hi Crestline team,\n\nEdited draft ready for review.",
+                },
+            )
+            assert res.status_code == 200
+            body = res.json()
+            assert body["email"] == "owner@crestlinedental.in"
+            assert body["email_subject"] == "Updated mobile booking mockup for Crestline"
+            assert "Edited draft" in body["email_body"]
+            assert body["message_ready"] == "Y"
+            assert body["status"] == "Not Sent"
+
+            # 2. Validation guardrails (CRLF injection -> 422, placeholder/invalid email -> 400, missing lead -> 404, Sending lock -> 400)
+            bad_crlf = client.patch(
+                "/api/leads/local_smb_batch2:1/template",
+                json={"email_subject": "Hi\nBcc: evil@test.com", "email_body": "Body"},
+            )
+            assert bad_crlf.status_code == 422
+
+            bad_email = client.patch(
+                "/api/leads/local_smb_batch2:1/template",
+                json={"email": "dl.compliance@jadeglobal.com", "email_subject": "Ok", "email_body": "Body"},
+            )
+            assert bad_email.status_code == 400
+
+            assert client.patch(
+                "/api/leads/does_not_exist:99/template",
+                json={"email_subject": "Ok", "email_body": "Body"},
+            ).status_code == 404
+
+            lead_repo.update_fields("local_smb_batch2:1", {"status": "Sending"})
+            locked_res = client.patch(
+                "/api/leads/local_smb_batch2:1/template",
+                json={"email_subject": "Changed", "email_body": "Changed body"},
+            )
+            assert locked_res.status_code == 400
+
+            # 3. Restore status & re-run GET /api/search -> edited template & email stay intact
+            lead_repo.update_fields("local_smb_batch2:1", {"status": "Not Sent"})
+            search_res = client.get("/api/search")
+            assert search_res.status_code == 200
+            saved = next(x for x in search_res.json()["leads"] if x["lead_key"] == "local_smb_batch2:1")
+            assert saved["email"] == "owner@crestlinedental.in"
+            assert saved["email_subject"] == "Updated mobile booking mockup for Crestline"

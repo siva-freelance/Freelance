@@ -1,6 +1,8 @@
 """MongoDB connection manager with thread-safe initialization, explicit timeouts, and index setup."""
 
 import threading
+from typing import Any
+import certifi
 from pymongo import MongoClient
 from pymongo.database import Database
 from pymongo.errors import PyMongoError
@@ -27,11 +29,14 @@ class MongoManager:
         if self._client is None:
             with self._lock:
                 if self._client is None:
-                    self._client = MongoClient(
-                        self._settings.mongo_uri,
-                        serverSelectionTimeoutMS=self._settings.mongo_server_selection_timeout_ms,
-                        socketTimeoutMS=self._settings.mongo_socket_timeout_ms,
-                    )
+                    client_kwargs: dict[str, Any] = {
+                        "serverSelectionTimeoutMS": self._settings.mongo_server_selection_timeout_ms,
+                        "socketTimeoutMS": self._settings.mongo_socket_timeout_ms,
+                    }
+                    uri_low = self._settings.mongo_uri.lower()
+                    if uri_low.startswith("mongodb+srv://") or "tls=true" in uri_low or "ssl=true" in uri_low:
+                        client_kwargs["tlsCAFile"] = certifi.where()
+                    self._client = MongoClient(self._settings.mongo_uri, **client_kwargs)
         return self._client[self._settings.mongo_db_name]
 
     def ensure_indexes(self) -> None:
