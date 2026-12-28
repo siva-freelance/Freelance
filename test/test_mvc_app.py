@@ -5,6 +5,7 @@ from tempfile import TemporaryDirectory
 import time
 from urllib.error import HTTPError
 
+from fastapi import HTTPException
 from fastapi.testclient import TestClient
 import pydantic
 from pymongo.errors import PyMongoError
@@ -22,7 +23,12 @@ from app.controllers.deps import (
     get_pph_service,
     get_sent_repo,
 )
-from app.controllers.web_controller import get_dashboard_extras, get_dashboard_repos, get_frontend_dist_dir
+from app.controllers.web_controller import (
+    _serve_dist_file,
+    get_dashboard_extras,
+    get_dashboard_repos,
+    get_frontend_dist_dir,
+)
 from app.main import create_app
 from app.models.database import DatabaseUnavailableError, MongoManager
 from app.models.dtos import (
@@ -1063,23 +1069,42 @@ def test_fastapi_mvc_zero_param_search_send_and_degraded_paths():
 def test_angular_spa_static_serving_and_cors():
     with TemporaryDirectory() as td:
         tmp = Path(td)
-        app = create_app(settings=_test_settings(tmp), mongo_manager=FakeMongoManager(healthy=True))
-        app.dependency_overrides[get_lead_repo] = lambda: InMemoryLeadRepo()
+        dist_dir = tmp / "angular_dist"
+        (dist_dir / "assets").mkdir(parents=True)
+        (dist_dir / "media").mkdir(parents=True)
+        (dist_dir / "index.html").write_text(
+            "<!doctype html><html><body><app-root></app-root></body></html>",
+            encoding="utf-8",
+        )
+        (dist_dir / "main-TEST1234.js").write_text("console.log('angular-ok');", encoding="utf-8")
+        (dist_dir / "assets" / "logo.svg").write_text("<svg></svg>", encoding="utf-8")
+        (dist_dir / "media" / "font.woff2").write_bytes(b"font-bytes")
 
-        dist_dir = Path(__file__).resolve().parent.parent / "frontend" / "dist" / "freelance-ui" / "browser"
-        assert (dist_dir / "index.html").is_file(), "Compiled Angular browser bundle missing"
-        js_bundle = next(dist_dir.glob("main-*.js"))
+        # Fail PyMongo to prove Angular SPA serving on GET / is completely lazy and skips MongoDB
+        app = create_app(
+            settings=_test_settings(tmp, mongo_uri=""),
+            mongo_manager=FakeMongoManager(healthy=False, fail_pymongo=True),
+        )
+        app.dependency_overrides[get_frontend_dist_dir] = lambda: dist_dir
+        app.dependency_overrides[get_lead_repo] = lambda: InMemoryLeadRepo()
 
         with TestClient(app) as client:
             root = client.get("/")
             assert root.status_code == 200
             assert "<app-root></app-root>" in root.text
 
-            bundle_res = client.get(f"/{js_bundle.name}")
+            bundle_res = client.get("/main-TEST1234.js")
             assert bundle_res.status_code == 200
+            assert "angular-ok" in bundle_res.text
 
-            # Path traversal outside dist_dir blocked cleanly
+            assert client.get("/assets/logo.svg").status_code == 200
+            assert client.get("/media/font.woff2").status_code == 200
+
+            # Path traversal outside dist_dir blocked cleanly via HTTP and direct helper call
             assert client.get("/../../pyproject.toml").status_code == 404
+            with pytest.raises(HTTPException) as exc_info:
+                _serve_dist_file("../../pyproject.toml", dist_dir)
+            assert exc_info.value.status_code == 404
 
             # CORS headers returned for Angular dev server origin
             cors_res = client.get("/api/leads", headers={"Origin": "http://localhost:4200"})

@@ -1,7 +1,7 @@
 import { CommonModule } from '@angular/common';
-import { Component, computed, inject, OnInit, signal } from '@angular/core';
+import { Component, computed, HostListener, inject, OnInit, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
-import { forkJoin, catchError, of } from 'rxjs';
+import { catchError, forkJoin, of } from 'rxjs';
 import { BarChartComponent } from './components/bar-chart/bar-chart.component';
 import {
   BarChartRow,
@@ -28,10 +28,10 @@ const STATUS_COLORS: Record<string, string> = {
 };
 
 const DEFAULT_SOURCES: SourceCatalogStatus[] = [
-  { source: 'PeoplePerHour', url: 'https://www.peopleperhour.com/freelance-jobs/technology-programming', mode: 'automatic', status: 'ok', eligible_count: 0, note: 'Live embedded state scanner', error: '' },
-  { source: 'Twine', url: 'https://www.twine.net/jobs', mode: 'automatic', status: 'ok', eligible_count: 0, note: 'Live job card scanner', error: '' },
-  { source: 'We Work Remotely', url: 'https://weworkremotely.com/categories/remote-full-stack-programming-jobs', mode: 'automatic', status: 'ok', eligible_count: 0, note: 'Public RSS feeds', error: '' },
-  { source: 'Y Combinator companies', url: 'https://www.ycombinator.com/companies', mode: 'automatic_feed', status: 'ok', eligible_count: 0, note: 'Public yc-oss JSON feed', error: '' },
+  { source: 'PeoplePerHour', url: 'https://www.peopleperhour.com/freelance-jobs/technology-programming', mode: 'automatic', status: 'pending', eligible_count: 0, note: 'Click Search Leads to scan live state', error: '' },
+  { source: 'Twine', url: 'https://www.twine.net/jobs', mode: 'automatic', status: 'pending', eligible_count: 0, note: 'Click Search Leads to scan job cards', error: '' },
+  { source: 'We Work Remotely', url: 'https://weworkremotely.com/categories/remote-full-stack-programming-jobs', mode: 'automatic', status: 'pending', eligible_count: 0, note: 'Public RSS feeds', error: '' },
+  { source: 'Y Combinator companies', url: 'https://www.ycombinator.com/companies', mode: 'automatic_feed', status: 'pending', eligible_count: 0, note: 'Public yc-oss JSON feed', error: '' },
   { source: 'Reddit r/forhire', url: 'https://www.reddit.com/r/forhire/', mode: 'oauth_optional', status: 'auth_required', eligible_count: 0, note: 'Uses REDDIT_OAUTH_TOKEN or manual review', error: '' },
   { source: 'Freelancer.com', url: 'https://www.freelancer.com/jobs/', mode: 'oauth_optional', status: 'auth_required', eligible_count: 0, note: 'Uses FREELANCER_OAUTH_TOKEN or manual import', error: '' },
   { source: 'Product Hunt', url: 'https://www.producthunt.com/', mode: 'oauth_optional', status: 'auth_required', eligible_count: 0, note: 'Uses PRODUCTHUNT_TOKEN or manual review', error: '' },
@@ -50,10 +50,10 @@ const DEFAULT_SOURCES: SourceCatalogStatus[] = [
   selector: 'app-root',
   imports: [CommonModule, FormsModule, BarChartComponent],
   templateUrl: './app.html',
-  styleUrl: './app.css',
 })
 export class App implements OnInit {
   protected readonly api = inject(OutreachApiService);
+  private loadSeq = 0;
 
   // Core state signals
   protected readonly health = signal<HealthResponse | null>(null);
@@ -67,17 +67,25 @@ export class App implements OnInit {
   });
   protected readonly sourceCatalog = signal<SourceCatalogStatus[]>(DEFAULT_SOURCES);
   protected readonly loading = signal(false);
+  protected readonly actionBusy = signal(false);
   protected readonly consoleOutput = signal<string>('');
   protected readonly activeTab = signal<'leads' | 'jobs' | 'ideas' | 'leadgen'>('leads');
 
-  // Filter dropdown signals
+  // Lead & global filter dropdown signals
   protected readonly filterBatch = signal('');
+  protected readonly filterCity = signal('');
+  protected readonly filterCategory = signal('');
   protected readonly filterStatus = signal('');
   protected readonly filterEmailReady = signal('');
   protected readonly filterPropTier = signal('');
   protected readonly filterPropSource = signal('');
   protected readonly filterPropCountry = signal('');
   protected readonly filterKeyword = signal('');
+
+  // Email Dispatch Log filters (Tab 1)
+  protected readonly dispatchBatch = signal('');
+  protected readonly dispatchReplyState = signal<'' | 'replied' | 'awaiting'>('');
+  protected readonly dispatchQuery = signal('');
 
   // Batch outreach controls
   protected readonly sendBatchName = signal('');
@@ -116,7 +124,6 @@ export class App implements OnInit {
   );
   protected readonly selectedSiteKey = signal('');
 
-  // Dropdown options computed from loaded MongoDB data
   protected readonly batchOptions = computed(() => {
     const counts = new Map<string, number>();
     for (const lead of this.leads()) {
@@ -129,27 +136,66 @@ export class App implements OnInit {
       .map(([batch, count]) => ({ batch, count }));
   });
 
-  protected readonly proposalSourceOptions = computed(() => {
-    return Array.from(new Set(this.proposals().map((p) => p.source).filter(Boolean))).sort();
-  });
+  protected readonly cityOptions = computed(() =>
+    Array.from(new Set(this.leads().map((l) => l.location).filter(Boolean))).sort(),
+  );
 
-  // Live filtered slices
+  protected readonly categoryOptions = computed(() =>
+    Array.from(new Set(this.leads().map((l) => l.category || l.segment).filter(Boolean))).sort(),
+  );
+
+  protected readonly dispatchBatchOptions = computed(() =>
+    Array.from(new Set(this.sentMail().items.map((s) => s.batch).filter(Boolean))).sort(),
+  );
+
+  protected readonly proposalSourceOptions = computed(() =>
+    Array.from(new Set(this.proposals().map((p) => p.source).filter(Boolean))).sort(),
+  );
+
   protected readonly filteredLeads = computed(() => {
     const batch = this.filterBatch();
+    const city = this.filterCity();
+    const cat = this.filterCategory();
     const status = this.filterStatus();
     const emailMode = this.filterEmailReady();
     const q = this.filterKeyword().trim().toLowerCase();
 
     return this.leads().filter((l) => {
       if (batch && l.batch !== batch) return false;
+      if (city && l.location !== city) return false;
+      if (cat && (l.category || l.segment) !== cat) return false;
       if (status && l.status !== status) return false;
       const hasEmail = Boolean(l.email && l.email.includes('@'));
-      const ready = hasEmail && Boolean(l.email_body) && Boolean(l.email_subject);
+      const hasDraft = Boolean(l.email_body && l.email_subject);
+      const ready = hasEmail && hasDraft;
       if (emailMode === 'ready' && !ready) return false;
       if (emailMode === 'has_email' && !hasEmail) return false;
       if (emailMode === 'no_email' && hasEmail) return false;
+      if (emailMode === 'drafted' && !hasDraft) return false;
+      if (emailMode === 'no_draft' && hasDraft) return false;
       if (q) {
-        const hay = `${l.name} ${l.category} ${l.location} ${l.email} ${l.batch}`.toLowerCase();
+        const hay =
+          `${l.name} ${l.category} ${l.location} ${l.email} ${l.batch} ${l.email_subject} ${(l.problems || []).join(' ')}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  });
+
+  protected readonly displayedLeads = computed(() => this.filteredLeads().slice(0, 150));
+
+  protected readonly filteredSentItems = computed(() => {
+    const batch = this.dispatchBatch();
+    const replyState = this.dispatchReplyState();
+    const q = this.dispatchQuery().trim().toLowerCase();
+
+    return this.sentMail().items.filter((item) => {
+      if (batch && item.batch !== batch) return false;
+      const hasReply = Boolean(item.replied_at);
+      if (replyState === 'replied' && !hasReply) return false;
+      if (replyState === 'awaiting' && hasReply) return false;
+      if (q) {
+        const hay = `${item.business} ${item.recipient} ${item.subject} ${item.batch}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -174,7 +220,6 @@ export class App implements OnInit {
     });
   });
 
-  // Live KPIs
   protected readonly emailableReadyCount = computed(
     () =>
       this.leads().filter(
@@ -196,7 +241,6 @@ export class App implements OnInit {
       .reduce((sum, s) => sum + (s.flat_monthly_fee_usd || 1000), 0),
   );
 
-  // Live SVG graph datasets
   protected readonly statusChartRows = computed<BarChartRow[]>(() => {
     const list = this.filteredLeads();
     const order = ['Not Sent', 'Sending', 'Sent', 'Replied', 'Call Booked', 'Won', 'Skipped'];
@@ -245,27 +289,9 @@ export class App implements OnInit {
     const ideaCount = this.ideas().filter((i) => i.status !== 'dropped').length;
     const countMax = Math.max(5, siteCount, ideaCount);
     return [
-      {
-        label: '10m Goal ($10k)',
-        total: rented10m,
-        max: 10000,
-        color: '#22c55e',
-        text: `$${rented10m.toLocaleString()}/$10k`,
-      },
-      {
-        label: 'LeadGen Plans',
-        total: siteCount,
-        max: countMax,
-        color: '#38bdf8',
-        text: `${siteCount} sites`,
-      },
-      {
-        label: 'Active Ideas',
-        total: ideaCount,
-        max: countMax,
-        color: '#818cf8',
-        text: `${ideaCount} ideas`,
-      },
+      { label: '10m Goal ($10k)', total: rented10m, max: 10000, color: '#22c55e', text: `$${rented10m.toLocaleString()}/$10k` },
+      { label: 'LeadGen Plans', total: siteCount, max: countMax, color: '#38bdf8', text: `${siteCount} sites` },
+      { label: 'Active Ideas', total: ideaCount, max: countMax, color: '#818cf8', text: `${ideaCount} ideas` },
     ];
   });
 
@@ -277,11 +303,30 @@ export class App implements OnInit {
     () => this.leadgenSites().find((s) => s.site_key === this.selectedSiteKey()) ?? null,
   );
 
+  @HostListener('document:keydown.escape')
+  onEscapeKey(): void {
+    if (this.selectedLeadModal() !== null) {
+      this.selectedLeadModal.set(null);
+    }
+  }
+
   ngOnInit(): void {
     this.refreshDashboard();
   }
 
+  setSendLimit(raw: number | string): void {
+    const num = Math.trunc(Number(raw));
+    if (!Number.isFinite(num) || num < 1) {
+      this.sendLimit.set(1);
+    } else if (num > 50) {
+      this.sendLimit.set(50);
+    } else {
+      this.sendLimit.set(num);
+    }
+  }
+
   refreshDashboard(): void {
+    const seq = ++this.loadSeq;
     this.loading.set(true);
     forkJoin({
       health: this.api.getHealth().pipe(catchError(() => of(null))),
@@ -291,8 +336,10 @@ export class App implements OnInit {
       sites: this.api.getLocalLeadGenSites().pipe(catchError(() => of([] as LocalLeadGenSite[]))),
       sent: this.api.getSentMail(50).pipe(catchError(() => of({ summary: { total: 0, replied: 0, awaiting: 0 }, items: [] }))),
     }).subscribe((res) => {
+      if (seq !== this.loadSeq) return;
       this.health.set(res.health);
       this.leads.set(res.leads);
+      this.statusEdits.set({});
       this.proposals.set(res.proposals);
       this.ideas.set(res.ideas);
       this.leadgenSites.set(res.sites);
@@ -312,11 +359,15 @@ export class App implements OnInit {
   }
 
   runUnifiedSearch(): void {
+    if (this.loading() || this.actionBusy()) return;
+    const seq = ++this.loadSeq;
     this.loading.set(true);
     this.showLog('Running GET /api/search across 16 sources, mdFiles/, OSM, and email templates...');
     this.api.runUnifiedSearch().subscribe({
       next: (res) => {
+        if (seq !== this.loadSeq) return;
         this.leads.set(res.leads);
+        this.statusEdits.set({});
         this.proposals.set(res.proposals);
         if (res.sources?.length) {
           this.sourceCatalog.set(res.sources);
@@ -335,49 +386,77 @@ export class App implements OnInit {
   }
 
   previewSearchSend(): void {
+    if (this.actionBusy()) return;
+    this.actionBusy.set(true);
+    const batchFilter = this.filterBatch() || undefined;
     this.showLog('Running dry-run preview on POST /api/search/send...');
-    this.api.sendSearchLeads({ limit: this.sendLimit(), approved: false }).subscribe({
-      next: (res) => this.showLog(res),
-      error: (err) => this.showLogError(err),
+    this.api.sendSearchLeads({ batch: batchFilter, limit: this.sendLimit(), approved: false }).subscribe({
+      next: (res) => {
+        this.showLog(res);
+        this.actionBusy.set(false);
+      },
+      error: (err) => {
+        this.showLogError(err);
+        this.actionBusy.set(false);
+      },
     });
   }
 
   sendSearchApprovedAll(): void {
-    if (typeof window !== 'undefined' && !window.confirm(`Send up to ${this.sendLimit()} ready DB client emails via POST /api/search/send?`)) {
+    if (this.actionBusy()) return;
+    const batchFilter = this.filterBatch() || undefined;
+    const label = batchFilter ? `batch '${batchFilter}'` : 'ready DB client leads';
+    if (typeof window !== 'undefined' && !window.confirm(`Send up to ${this.sendLimit()} emails for ${label} via POST /api/search/send?`)) {
       return;
     }
-    this.api.sendSearchLeads({ limit: this.sendLimit(), approved: true }).subscribe({
+    this.actionBusy.set(true);
+    this.api.sendSearchLeads({ batch: batchFilter, limit: this.sendLimit(), approved: true }).subscribe({
       next: (res) => {
         this.showLog(res);
+        this.actionBusy.set(false);
         if (res.sent_count > 0) this.refreshDashboard();
       },
-      error: (err) => this.showLogError(err),
+      error: (err) => {
+        this.showLogError(err);
+        this.actionBusy.set(false);
+      },
     });
   }
 
   sendBatchAction(approved: boolean): void {
     const batch = this.sendBatchName();
     const limit = this.sendLimit();
-    if (!batch) return;
+    if (!batch || this.actionBusy()) return;
     if (approved && typeof window !== 'undefined' && !window.confirm(`Send up to ${limit} approved emails for batch '${batch}'?`)) {
       return;
     }
+    this.actionBusy.set(true);
     this.api.sendOutreachBatch({ batch, limit, dry_run: !approved, approved }).subscribe({
       next: (res) => {
         this.showLog(res);
+        this.actionBusy.set(false);
         if (res.sent_count > 0) this.refreshDashboard();
       },
-      error: (err) => this.showLogError(err),
+      error: (err) => {
+        this.showLogError(err);
+        this.actionBusy.set(false);
+      },
     });
   }
 
   checkReplies(): void {
+    if (this.actionBusy()) return;
+    this.actionBusy.set(true);
     this.api.checkReplies().subscribe({
       next: (res) => {
         this.showLog(res);
+        this.actionBusy.set(false);
         this.refreshDashboard();
       },
-      error: (err) => this.showLogError(err),
+      error: (err) => {
+        this.showLogError(err);
+        this.actionBusy.set(false);
+      },
     });
   }
 
@@ -397,30 +476,49 @@ export class App implements OnInit {
   }
 
   saveLeadStatus(lead: Lead): void {
+    if (this.actionBusy()) return;
     const status = this.pendingLeadStatus(lead);
+    this.actionBusy.set(true);
     this.api.updateLeadStatus(lead.lead_key, status).subscribe({
       next: (updated) => {
         this.leads.update((items) => items.map((l) => (l.lead_key === updated.lead_key ? updated : l)));
+        this.statusEdits.update((cur) => {
+          const copy = { ...cur };
+          delete copy[updated.lead_key];
+          return copy;
+        });
         this.showLog(updated);
+        this.actionBusy.set(false);
       },
-      error: (err) => this.showLogError(err),
+      error: (err) => {
+        this.showLogError(err);
+        this.actionBusy.set(false);
+      },
     });
   }
 
   sendSingleLeadFromModal(lead: Lead): void {
+    if (this.actionBusy()) return;
+    this.actionBusy.set(true);
     this.api.sendSearchLeads({ lead_key: lead.lead_key, approved: true }).subscribe({
       next: (res) => {
         this.showLog(res);
+        this.actionBusy.set(false);
         if (res.sent_count >= 1) {
           this.selectedLeadModal.set(null);
           this.refreshDashboard();
         }
       },
-      error: (err) => this.showLogError(err),
+      error: (err) => {
+        this.showLogError(err);
+        this.actionBusy.set(false);
+      },
     });
   }
 
   submitManualImport(): void {
+    if (this.actionBusy()) return;
+    this.actionBusy.set(true);
     this.api
       .importManualJobs({
         default_source: this.impSource(),
@@ -441,23 +539,29 @@ export class App implements OnInit {
       .subscribe({
         next: (res) => {
           this.showLog(res);
+          this.actionBusy.set(false);
           this.refreshDashboard();
         },
-        error: (err) => this.showLogError(err),
+        error: (err) => {
+          this.showLogError(err);
+          this.actionBusy.set(false);
+        },
       });
   }
 
   submitIdea(): void {
+    if (this.actionBusy()) return;
     const skills = this.ideaSkills()
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean);
+    this.actionBusy.set(true);
     this.api
       .createIdea({
         problem: this.ideaProblem(),
         category: this.ideaCategory(),
         skills,
-        target_mrr_usd: this.ideaMrr(),
+        target_mrr_usd: Math.max(100, Math.trunc(Number(this.ideaMrr()) || 2500)),
       })
       .subscribe({
         next: (idea) => {
@@ -467,8 +571,12 @@ export class App implements OnInit {
           });
           this.selectIdea(idea.idea_key);
           this.showLog(idea);
+          this.actionBusy.set(false);
         },
-        error: (err) => this.showLogError(err),
+        error: (err) => {
+          this.showLogError(err);
+          this.actionBusy.set(false);
+        },
       });
   }
 
@@ -483,7 +591,8 @@ export class App implements OnInit {
 
   saveIdeaStage(): void {
     const cur = this.selectedIdea();
-    if (!cur) return;
+    if (!cur || this.actionBusy()) return;
+    this.actionBusy.set(true);
     this.api
       .updateIdea(cur.idea_key, {
         status: this.ideaEditStage(),
@@ -493,13 +602,22 @@ export class App implements OnInit {
         next: (updated) => {
           this.ideas.update((list) => list.map((i) => (i.idea_key === updated.idea_key ? updated : i)));
           this.showLog(updated);
+          this.actionBusy.set(false);
         },
-        error: (err) => this.showLogError(err),
+        error: (err) => {
+          this.showLogError(err);
+          this.actionBusy.set(false);
+        },
       });
   }
 
   submitLeadGen(): void {
+    if (this.actionBusy()) return;
     const rawComp = this.lgCompanies().trim();
+    if (rawComp !== '' && !/^\d+$/.test(rawComp)) {
+      this.consoleOutput.set('Error: Maps Companies count must be a whole number (or leave blank for live OSM lookup).');
+      return;
+    }
     const cand: {
       city: string;
       state: string;
@@ -510,17 +628,18 @@ export class App implements OnInit {
       city: this.lgCity(),
       state: this.lgState(),
       service: this.lgService(),
-      monthly_searches_estimate: this.lgSearches(),
+      monthly_searches_estimate: Math.max(0, Math.trunc(Number(this.lgSearches()) || 0)),
     };
     if (rawComp !== '') {
-      cand.competitor_companies_override = Number(rawComp);
+      cand.competitor_companies_override = Number.parseInt(rawComp, 10);
     }
+    this.actionBusy.set(true);
     this.api
       .createLocalLeadGen({
         service: this.lgService(),
         candidates: [cand],
         questions: this.lgQuestion().trim() ? [this.lgQuestion().trim()] : [],
-        flat_monthly_fee_usd: this.lgFee(),
+        flat_monthly_fee_usd: Math.max(100, Math.trunc(Number(this.lgFee()) || 1000)),
         connector_disclosure: this.lgDisclosure(),
         no_fake_gbp_listing: true,
       })
@@ -532,8 +651,12 @@ export class App implements OnInit {
           });
           this.selectedSiteKey.set(site.site_key);
           this.showLog(site);
+          this.actionBusy.set(false);
         },
-        error: (err) => this.showLogError(err),
+        error: (err) => {
+          this.showLogError(err);
+          this.actionBusy.set(false);
+        },
       });
   }
 
@@ -544,18 +667,31 @@ export class App implements OnInit {
     free_trial_calls_given?: number;
   }): void {
     const cur = this.selectedSite();
-    if (!cur) return;
+    if (!cur || this.actionBusy()) return;
+    this.actionBusy.set(true);
     this.api.updateLocalLeadGen(cur.site_key, patch).subscribe({
       next: (updated) => {
         this.leadgenSites.update((list) => list.map((s) => (s.site_key === updated.site_key ? updated : s)));
         this.showLog(updated);
+        this.actionBusy.set(false);
       },
-      error: (err) => this.showLogError(err),
+      error: (err) => {
+        this.showLogError(err);
+        this.actionBusy.set(false);
+      },
     });
+  }
+
+  resetDispatchFilters(): void {
+    this.dispatchBatch.set('');
+    this.dispatchReplyState.set('');
+    this.dispatchQuery.set('');
   }
 
   resetFilters(): void {
     this.filterBatch.set('');
+    this.filterCity.set('');
+    this.filterCategory.set('');
     this.filterStatus.set('');
     this.filterEmailReady.set('');
     this.filterPropTier.set('');
@@ -568,11 +704,28 @@ export class App implements OnInit {
     this.consoleOutput.set(typeof data === 'string' ? data : JSON.stringify(data, null, 2));
   }
 
-  private showLogError(err: unknown): void {
-    const msg =
-      (err as { error?: { detail?: string }; message?: string })?.error?.detail ??
-      (err as { message?: string })?.message ??
-      'Request failed';
-    this.consoleOutput.set(`Error: ${msg}`);
+  protected showLogError(err: unknown): void {
+    const e = err as { error?: { detail?: unknown }; message?: string };
+    const detail = e?.error?.detail;
+    let formatted: string;
+    if (Array.isArray(detail)) {
+      formatted = detail
+        .map((item) => {
+          if (item && typeof item === 'object') {
+            const obj = item as { loc?: unknown[]; msg?: unknown };
+            const loc = Array.isArray(obj.loc) ? obj.loc.join('.') : 'input';
+            return `${loc}: ${String(obj.msg ?? JSON.stringify(item))}`;
+          }
+          return String(item);
+        })
+        .join('; ');
+    } else if (detail && typeof detail === 'object') {
+      formatted = JSON.stringify(detail);
+    } else if (detail !== undefined && detail !== null) {
+      formatted = String(detail);
+    } else {
+      formatted = e?.message || 'Request failed';
+    }
+    this.consoleOutput.set(`Error: ${formatted}`);
   }
 }

@@ -265,6 +265,51 @@
     <!-- TAB 1: LEADS & EMAILS -->
     <div id="tab-leads" class="tab-panel active">
       <div class="card" style="margin-bottom: 14px;">
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+          <strong id="leadTabCount">Filter Leads</strong>
+          <button class="sm" onclick="resetFilters()">Reset Lead Filters</button>
+        </div>
+        <div class="filter-bar" style="margin-bottom: 0;">
+          <div class="field">
+            <label for="filterLeadCity">City / Hub</label>
+            <select id="filterLeadCity" onchange="applyFilters()"></select>
+          </div>
+          <div class="field">
+            <label for="filterLeadCategory">Category</label>
+            <select id="filterLeadCategory" onchange="applyFilters()"></select>
+          </div>
+          <div class="field">
+            <label for="tabBatchMirror">Batch</label>
+            <select id="tabBatchMirror" onchange="syncFilter('filterBatch', this.value)"></select>
+          </div>
+          <div class="field">
+            <label for="tabStatusMirror">Status</label>
+            <select id="tabStatusMirror" onchange="syncFilter('filterStatus', this.value)">
+              <option value="">All Statuses</option>
+              <option value="Not Sent">Not Sent</option>
+              <option value="Sending">Sending</option>
+              <option value="Sent">Sent</option>
+              <option value="Replied">Replied</option>
+              <option value="Call Booked">Call Booked</option>
+              <option value="Won">Won</option>
+              <option value="Skipped">Skipped</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="tabEmailMirror">Email Readiness</label>
+            <select id="tabEmailMirror" onchange="syncFilter('filterEmailReady', this.value)">
+              <option value="">All Leads</option>
+              <option value="ready">Valid Email + Template Ready</option>
+              <option value="has_email">Has Email</option>
+              <option value="no_email">No Email Yet</option>
+              <option value="drafted">Template Drafted (Y)</option>
+              <option value="no_draft">No Template Yet</option>
+            </select>
+          </div>
+        </div>
+      </div>
+
+      <div class="card" style="margin-bottom: 14px;">
         <div class="actions">
           <div style="min-width: 220px;">
             <select id="sendBatchSelect"></select>
@@ -279,7 +324,7 @@
         </div>
       </div>
 
-      <div class="card" style="overflow-x:auto;">
+      <div class="card" style="overflow-x:auto; margin-bottom: 16px;">
         <table>
           <thead>
             <tr>
@@ -292,6 +337,43 @@
             </tr>
           </thead>
           <tbody id="leadsTableBody"></tbody>
+        </table>
+      </div>
+
+      <div class="card" style="overflow-x:auto;">
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+          <strong id="dispatchCount">Email Dispatch History</strong>
+          <button class="sm" onclick="resetDispatchFilters()">Reset Dispatch Filters</button>
+        </div>
+        <div class="filter-bar" style="margin-bottom: 12px;">
+          <div class="field">
+            <label for="dispatchBatch">Dispatch Batch</label>
+            <select id="dispatchBatch" onchange="renderDispatchTable()"></select>
+          </div>
+          <div class="field">
+            <label for="dispatchReply">Reply State</label>
+            <select id="dispatchReply" onchange="renderDispatchTable()">
+              <option value="">All Sent Emails</option>
+              <option value="awaiting">Awaiting Reply</option>
+              <option value="replied">Replied</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="dispatchQuery">Recipient / Subject Search</label>
+            <input id="dispatchQuery" type="text" placeholder="Search recipient, business, subject..." oninput="renderDispatchTable()" />
+          </div>
+        </div>
+        <table>
+          <thead>
+            <tr>
+              <th>Sent At</th>
+              <th>Business &amp; Batch</th>
+              <th>Recipient</th>
+              <th>Subject</th>
+              <th>Reply Status</th>
+            </tr>
+          </thead>
+          <tbody id="dispatchTableBody"></tbody>
         </table>
       </div>
     </div>
@@ -482,20 +564,48 @@
 
     function populateFilterDropdowns() {
       const batchSel = document.getElementById('filterBatch');
+      const tabBatchSel = document.getElementById('tabBatchMirror');
       const sendBatchSel = document.getElementById('sendBatchSelect');
+      const citySel = document.getElementById('filterLeadCity');
+      const catSel = document.getElementById('filterLeadCategory');
+      const dispBatchSel = document.getElementById('dispatchBatch');
       const srcSel = document.getElementById('filterPropSource');
 
       const curBatch = batchSel.value;
       const batches = Array.from(new Set(STATE.leads.map(l => l.batch).filter(Boolean))).sort();
       clearEl(batchSel);
+      clearEl(tabBatchSel);
       clearEl(sendBatchSel);
       batchSel.appendChild(el('option', { value: '' }, `All Batches (${STATE.leads.length})`));
+      tabBatchSel.appendChild(el('option', { value: '' }, `All Batches (${STATE.leads.length})`));
       batches.forEach(b => {
         const cnt = STATE.leads.filter(l => l.batch === b).length;
         batchSel.appendChild(el('option', { value: b }, `${b} (${cnt})`));
+        tabBatchSel.appendChild(el('option', { value: b }, `${b} (${cnt})`));
         sendBatchSel.appendChild(el('option', { value: b }, `${b} (${cnt})`));
       });
-      if (batches.includes(curBatch)) batchSel.value = curBatch;
+      if (batches.includes(curBatch)) { batchSel.value = curBatch; tabBatchSel.value = curBatch; }
+
+      const curCity = citySel.value;
+      const cities = Array.from(new Set(STATE.leads.map(l => l.location).filter(Boolean))).sort();
+      clearEl(citySel);
+      citySel.appendChild(el('option', { value: '' }, `All Cities (${cities.length})`));
+      cities.forEach(c => citySel.appendChild(el('option', { value: c }, c)));
+      if (cities.includes(curCity)) citySel.value = curCity;
+
+      const curCat = catSel.value;
+      const cats = Array.from(new Set(STATE.leads.map(l => l.category || l.segment).filter(Boolean))).sort();
+      clearEl(catSel);
+      catSel.appendChild(el('option', { value: '' }, 'All Categories'));
+      cats.forEach(c => catSel.appendChild(el('option', { value: c }, c)));
+      if (cats.includes(curCat)) catSel.value = curCat;
+
+      const curDispB = dispBatchSel.value;
+      const dispBatches = Array.from(new Set((STATE.sent_items || []).map(s => s.batch).filter(Boolean))).sort();
+      clearEl(dispBatchSel);
+      dispBatchSel.appendChild(el('option', { value: '' }, 'All Dispatch Batches'));
+      dispBatches.forEach(b => dispBatchSel.appendChild(el('option', { value: b }, b)));
+      if (dispBatches.includes(curDispB)) dispBatchSel.value = curDispB;
 
       const curSrc = srcSel.value;
       const srcs = Array.from(new Set(STATE.proposals.map(p => p.source).filter(Boolean))).sort();
@@ -515,24 +625,40 @@
       else STATE.leadgen_sites.forEach(s => lgSel.appendChild(el('option', { value: s.site_key }, `${s.recommended_domain} (${s.status})`)));
     }
 
+    function syncFilter(targetId, val) {
+      document.getElementById(targetId).value = val;
+      applyFilters();
+    }
+
     function getFilteredData() {
       const batch = document.getElementById('filterBatch').value;
+      const city = document.getElementById('filterLeadCity').value;
+      const cat = document.getElementById('filterLeadCategory').value;
       const status = document.getElementById('filterStatus').value;
       const emailMode = document.getElementById('filterEmailReady').value;
       const propTier = document.getElementById('filterPropTier').value;
       const propSource = document.getElementById('filterPropSource').value;
       const q = document.getElementById('filterSearch').value.trim().toLowerCase();
 
+      document.getElementById('tabBatchMirror').value = batch;
+      document.getElementById('tabStatusMirror').value = status;
+      document.getElementById('tabEmailMirror').value = emailMode;
+
       const leads = STATE.leads.filter(l => {
         if (batch && l.batch !== batch) return false;
+        if (city && l.location !== city) return false;
+        if (cat && (l.category || l.segment) !== cat) return false;
         if (status && l.status !== status) return false;
         const hasEmail = Boolean(l.email && l.email.includes('@'));
-        const isReady = hasEmail && Boolean(l.email_body) && Boolean(l.email_subject);
+        const hasDraft = Boolean(l.email_body && l.email_subject);
+        const isReady = hasEmail && hasDraft;
         if (emailMode === 'ready' && !isReady) return false;
         if (emailMode === 'has_email' && !hasEmail) return false;
         if (emailMode === 'no_email' && hasEmail) return false;
+        if (emailMode === 'drafted' && !hasDraft) return false;
+        if (emailMode === 'no_draft' && hasDraft) return false;
         if (q) {
-          const hay = `${l.name} ${l.category} ${l.location} ${l.email} ${l.batch}`.toLowerCase();
+          const hay = `${l.name} ${l.category} ${l.location} ${l.email} ${l.batch} ${l.email_subject}`.toLowerCase();
           if (!hay.includes(q)) return false;
         }
         return true;
@@ -932,15 +1058,67 @@
       }
     }
 
+    function renderDispatchTable() {
+      const all = STATE.sent_items || [];
+      const b = document.getElementById('dispatchBatch').value;
+      const rep = document.getElementById('dispatchReply').value;
+      const q = document.getElementById('dispatchQuery').value.trim().toLowerCase();
+      const filtered = all.filter(item => {
+        if (b && item.batch !== b) return false;
+        const hasRep = Boolean(item.replied_at);
+        if (rep === 'replied' && !hasRep) return false;
+        if (rep === 'awaiting' && hasRep) return false;
+        if (q) {
+          const hay = `${item.business} ${item.recipient} ${item.subject} ${item.batch}`.toLowerCase();
+          if (!hay.includes(q)) return false;
+        }
+        return true;
+      });
+      document.getElementById('dispatchCount').textContent = `Email Dispatch History (${filtered.length} of ${all.length})`;
+      const tbody = document.getElementById('dispatchTableBody');
+      clearEl(tbody);
+      if (!filtered.length) {
+        const tr = el('tr');
+        tr.appendChild(el('td', { colspan: '5', className: 'empty-msg' }, 'No dispatched emails match your filters.'));
+        tbody.appendChild(tr);
+        return;
+      }
+      filtered.forEach(item => {
+        const tr = el('tr');
+        tr.appendChild(el('td', { className: 'sub' }, (item.sent_at || '').slice(0, 16)));
+        const tdB = el('td');
+        tdB.appendChild(el('strong', {}, item.business || item.lead_key || ''));
+        tdB.appendChild(el('div', { className: 'sub' }, item.batch || ''));
+        tr.appendChild(tdB);
+        tr.appendChild(el('td', {}, item.recipient || ''));
+        tr.appendChild(el('td', {}, item.subject || ''));
+        const tdR = el('td');
+        tdR.appendChild(el('span', { className: item.replied_at ? 'pill pill-ok' : 'pill pill-warn' }, item.replied_at ? 'Replied' : 'Awaiting Reply'));
+        tr.appendChild(tdR);
+        tbody.appendChild(tr);
+      });
+    }
+
     function applyFilters() {
       const { leads, proposals } = getFilteredData();
+      document.getElementById('leadTabCount').textContent = `Filter Leads (${leads.length} of ${STATE.leads.length})`;
       renderCharts(leads, proposals);
       renderLeadsTable(leads);
       renderProposals(proposals);
+      renderDispatchTable();
+    }
+
+    function resetDispatchFilters() {
+      document.getElementById('dispatchBatch').value = '';
+      document.getElementById('dispatchReply').value = '';
+      document.getElementById('dispatchQuery').value = '';
+      renderDispatchTable();
     }
 
     function resetFilters() {
       document.getElementById('filterBatch').value = '';
+      document.getElementById('filterLeadCity').value = '';
+      document.getElementById('filterLeadCategory').value = '';
       document.getElementById('filterStatus').value = '';
       document.getElementById('filterEmailReady').value = '';
       document.getElementById('filterPropTier').value = '';

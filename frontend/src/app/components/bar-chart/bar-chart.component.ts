@@ -14,42 +14,45 @@ interface ComputedBar extends BarChartRow {
     @if (computedRows().length === 0) {
       <div class="empty-msg">{{ emptyMessage() }}</div>
     } @else {
-      <svg [attr.viewBox]="viewBox()" class="chart-svg">
+      <svg [attr.viewBox]="viewBox()" class="chart-svg" role="img" [attr.aria-label]="ariaLabel()">
         @for (row of computedRows(); track row.label) {
-          <text x="0" [attr.y]="row.y + 14" fill="#cbd5e1" font-size="11">
-            {{ row.shortLabel }}
-          </text>
-          <rect x="134" [attr.y]="row.y + 4" width="196" height="13" rx="4" fill="#17233a" />
-          @if (row.barW > 0) {
-            <rect
-              x="134"
-              [attr.y]="row.y + 4"
-              [attr.width]="row.barW"
-              height="13"
-              rx="4"
-              [attr.fill]="row.color"
-            />
-          }
-          @if (row.subW > 0) {
-            <rect
-              x="134"
-              [attr.y]="row.y + 4"
-              [attr.width]="row.subW"
-              height="13"
-              rx="4"
-              fill="#22c55e"
-            />
-          }
-          <text
-            x="416"
-            [attr.y]="row.y + 14"
-            fill="#e2e8f0"
-            font-size="11"
-            font-weight="600"
-            text-anchor="end"
-          >
-            {{ row.text }}
-          </text>
+          <g>
+            <title>{{ row.label }}: {{ row.text }}</title>
+            <text x="0" [attr.y]="row.y + 14" fill="#cbd5e1" font-size="11">
+              {{ row.shortLabel }}
+            </text>
+            <rect x="134" [attr.y]="row.y + 4" width="196" height="13" rx="4" fill="#17233a" />
+            @if (row.barW > 0) {
+              <rect
+                x="134"
+                [attr.y]="row.y + 4"
+                [attr.width]="row.barW"
+                height="13"
+                rx="4"
+                [attr.fill]="row.color"
+              />
+            }
+            @if (row.subW > 0) {
+              <rect
+                x="134"
+                [attr.y]="row.y + 4"
+                [attr.width]="row.subW"
+                height="13"
+                rx="4"
+                fill="#22c55e"
+              />
+            }
+            <text
+              x="416"
+              [attr.y]="row.y + 14"
+              fill="#e2e8f0"
+              font-size="11"
+              font-weight="600"
+              text-anchor="end"
+            >
+              {{ row.text }}
+            </text>
+          </g>
         }
       </svg>
     }
@@ -58,6 +61,7 @@ interface ComputedBar extends BarChartRow {
 export class BarChartComponent {
   readonly rows = input<BarChartRow[]>([]);
   readonly emptyMessage = input<string>('No data matching current filters');
+  readonly ariaLabel = input<string>('Data bar chart');
 
   protected readonly viewBox = computed(() => `0 0 420 ${this.rows().length * 26 + 8}`);
 

@@ -1,4 +1,4 @@
-"""HTML View controller serving compiled Angular SPA assets cleanly with Jinja2 fallback."""
+"""HTML View controller serving compiled Angular SPA assets cleanly with lazy Jinja2 fallback."""
 
 from pathlib import Path
 from typing import Any
@@ -25,6 +25,7 @@ from app.views.serializers import (
     serialize_local_leadgen,
     serialize_playbook,
     serialize_proposal,
+    serialize_sent_item,
 )
 
 TEMPLATES_DIR = Path(__file__).resolve().parent.parent / "views" / "templates"
@@ -82,6 +83,7 @@ def _render_jinja_fallback(
         sent_summary = {"total": 0, "replied": 0, "awaiting": 0}
         leads: list[dict[str, Any]] = []
         proposals: list[dict[str, Any]] = []
+        sent_items: list[dict[str, Any]] = []
         actionable_proposal_count = 0
     else:
         try:
@@ -89,6 +91,7 @@ def _render_jinja_fallback(
             sent_summary = sent_repo.count_summary()
             leads = [serialize_lead(d) for d in lead_repo.list_leads(limit=300)]
             proposals = [serialize_proposal(p) for p in pph_repo.list_proposals(limit=100)]
+            sent_items = [serialize_sent_item(s) for s in sent_repo.list_recent(limit=50)]
             actionable_proposal_count = pph_repo.count_proposals(actionable_only=True)
         except (PyMongoError, ValueError) as exc:
             db_error = f"Database unavailable ({type(exc).__name__})"
@@ -96,6 +99,7 @@ def _render_jinja_fallback(
             sent_summary = {"total": 0, "replied": 0, "awaiting": 0}
             leads = []
             proposals = []
+            sent_items = []
             actionable_proposal_count = 0
 
     emailable_ready_count = sum(
@@ -114,6 +118,7 @@ def _render_jinja_fallback(
         "ideas": ideas,
         "leadgen_sites": leadgen_sites,
         "playbooks": playbooks,
+        "sent_items": sent_items,
         "source_catalog": source_catalog,
         "lead_summary": lead_summary,
         "sent_summary": sent_summary,
@@ -141,21 +146,6 @@ def _render_jinja_fallback(
     )
 
 
-@router.get("/")
-def dashboard(
-    request: Request,
-    settings: Settings = Depends(get_settings_dep),
-    frontend_dir: Path = Depends(get_frontend_dist_dir),
-    repos=Depends(get_dashboard_repos),
-    extras=Depends(get_dashboard_extras),
-):
-    """Serve compiled Angular SPA when present, otherwise render the Jinja2 fallback dashboard."""
-    index_file = frontend_dir / "index.html"
-    if index_file.is_file():
-        return FileResponse(index_file)
-    return _render_jinja_fallback(request, settings, repos, extras)
-
-
 def _serve_dist_file(rel_path: str, frontend_dir: Path) -> FileResponse:
     base = frontend_dir.resolve()
     if not base.is_dir():
@@ -166,6 +156,26 @@ def _serve_dist_file(rel_path: str, frontend_dir: Path) -> FileResponse:
     raise HTTPException(status_code=404, detail="Not Found")
 
 
+@router.get("/")
+def dashboard(
+    request: Request,
+    settings: Settings = Depends(get_settings_dep),
+    mongo: MongoManager = Depends(get_mongo_dep),
+    frontend_dir: Path = Depends(get_frontend_dist_dir),
+):
+    """Serve compiled Angular SPA without touching MongoDB, falling back lazily to Jinja2 if unbuilt."""
+    index_file = frontend_dir / "index.html"
+    if index_file.is_file():
+        return FileResponse(index_file)
+
+    overrides = request.app.dependency_overrides
+    repos_fn = overrides.get(get_dashboard_repos)
+    extras_fn = overrides.get(get_dashboard_extras)
+    repos = repos_fn() if repos_fn is not None else get_dashboard_repos(mongo)
+    extras = extras_fn() if extras_fn is not None else get_dashboard_extras(mongo)
+    return _render_jinja_fallback(request, settings, repos, extras)
+
+
 @router.get("/assets/{asset_path:path}")
 def serve_angular_nested_asset(
     asset_path: str,
@@ -173,6 +183,15 @@ def serve_angular_nested_asset(
 ):
     """Serve nested compiled Angular assets under /assets/ safely."""
     return _serve_dist_file(f"assets/{asset_path}", frontend_dir)
+
+
+@router.get("/media/{asset_path:path}")
+def serve_angular_media_asset(
+    asset_path: str,
+    frontend_dir: Path = Depends(get_frontend_dist_dir),
+):
+    """Serve Angular application builder CSS media assets under /media/ safely."""
+    return _serve_dist_file(f"media/{asset_path}", frontend_dir)
 
 
 @router.get("/{asset_file}")

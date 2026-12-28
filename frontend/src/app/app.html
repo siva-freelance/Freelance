@@ -12,13 +12,13 @@
       </div>
     </div>
     <div class="toolbar">
-      <button class="primary" [disabled]="loading()" (click)="runUnifiedSearch()">
+      <button class="primary" [disabled]="loading() || actionBusy()" (click)="runUnifiedSearch()">
         {{ loading() ? 'Working...' : 'Search Leads & Generate Emails' }}
       </button>
-      <button class="warn" (click)="previewSearchSend()">Preview Ready Emails</button>
-      <button (click)="checkReplies()">Check Gmail Replies</button>
+      <button class="warn" [disabled]="actionBusy()" (click)="previewSearchSend()">Preview Ready Emails</button>
+      <button [disabled]="actionBusy()" (click)="checkReplies()">Check Gmail Replies</button>
       <button (click)="loadFollowups()">Due Follow-ups</button>
-      <button (click)="refreshDashboard()">Refresh Data</button>
+      <button [disabled]="loading()" (click)="refreshDashboard()">Refresh Data</button>
     </div>
   </header>
 
@@ -69,6 +69,24 @@
       </select>
     </div>
     <div class="field">
+      <label for="fCity">City / Hub Dropdown</label>
+      <select id="fCity" [ngModel]="filterCity()" (ngModelChange)="filterCity.set($event)">
+        <option value="">All Cities ({{ cityOptions().length }})</option>
+        @for (c of cityOptions(); track c) {
+          <option [value]="c">{{ c }}</option>
+        }
+      </select>
+    </div>
+    <div class="field">
+      <label for="fCat">Category / Segment</label>
+      <select id="fCat" [ngModel]="filterCategory()" (ngModelChange)="filterCategory.set($event)">
+        <option value="">All Categories</option>
+        @for (cat of categoryOptions(); track cat) {
+          <option [value]="cat">{{ cat }}</option>
+        }
+      </select>
+    </div>
+    <div class="field">
       <label for="fStatus">Lead Status Dropdown</label>
       <select id="fStatus" [ngModel]="filterStatus()" (ngModelChange)="filterStatus.set($event)">
         <option value="">All Statuses</option>
@@ -86,8 +104,10 @@
       <select id="fEmail" [ngModel]="filterEmailReady()" (ngModelChange)="filterEmailReady.set($event)">
         <option value="">All Leads</option>
         <option value="ready">Valid Email + Template Ready</option>
-        <option value="has_email">Has Email Only</option>
+        <option value="has_email">Has Email</option>
         <option value="no_email">No Email Yet</option>
+        <option value="drafted">Template Drafted (Y)</option>
+        <option value="no_draft">No Template Yet</option>
       </select>
     </div>
     <div class="field">
@@ -109,14 +129,6 @@
       </select>
     </div>
     <div class="field">
-      <label for="fCountry">Country Dropdown</label>
-      <select id="fCountry" [ngModel]="filterPropCountry()" (ngModelChange)="filterPropCountry.set($event)">
-        <option value="">All Countries</option>
-        <option value="United Kingdom">United Kingdom</option>
-        <option value="United States">United States</option>
-      </select>
-    </div>
-    <div class="field">
       <label for="fQuery">Keyword Search</label>
       <input
         id="fQuery"
@@ -127,7 +139,7 @@
       />
     </div>
     <div>
-      <button (click)="resetFilters()">Reset Filters</button>
+      <button (click)="resetFilters()">Reset All Filters</button>
     </div>
   </div>
 
@@ -190,8 +202,82 @@
     </button>
   </div>
 
-  <!-- TAB 1: LEADS & EMAILS -->
+  <!-- TAB 1: LEADS & EMAIL DISPATCH -->
   @if (activeTab() === 'leads') {
+    <!-- Dedicated Leads Table Filter Strip -->
+    <div class="card" style="margin-bottom: 14px;">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+        <strong>
+          Filter Leads (Showing {{ displayedLeads().length }} of {{ filteredLeads().length }} matching · {{ leads().length }} total)
+        </strong>
+        <button class="sm" (click)="resetFilters()">Reset Lead Filters</button>
+      </div>
+      <div class="filter-bar" style="margin-bottom: 0;">
+        <div class="field">
+          <label for="tabBatch">Batch</label>
+          <select id="tabBatch" [ngModel]="filterBatch()" (ngModelChange)="filterBatch.set($event)">
+            <option value="">All Batches</option>
+            @for (opt of batchOptions(); track opt.batch) {
+              <option [value]="opt.batch">{{ opt.batch }} ({{ opt.count }})</option>
+            }
+          </select>
+        </div>
+        <div class="field">
+          <label for="tabCity">City</label>
+          <select id="tabCity" [ngModel]="filterCity()" (ngModelChange)="filterCity.set($event)">
+            <option value="">All Cities</option>
+            @for (c of cityOptions(); track c) {
+              <option [value]="c">{{ c }}</option>
+            }
+          </select>
+        </div>
+        <div class="field">
+          <label for="tabCat">Category</label>
+          <select id="tabCat" [ngModel]="filterCategory()" (ngModelChange)="filterCategory.set($event)">
+            <option value="">All Categories</option>
+            @for (cat of categoryOptions(); track cat) {
+              <option [value]="cat">{{ cat }}</option>
+            }
+          </select>
+        </div>
+        <div class="field">
+          <label for="tabStatus">Status</label>
+          <select id="tabStatus" [ngModel]="filterStatus()" (ngModelChange)="filterStatus.set($event)">
+            <option value="">All Statuses</option>
+            <option value="Not Sent">Not Sent</option>
+            <option value="Sending">Sending</option>
+            <option value="Sent">Sent</option>
+            <option value="Replied">Replied</option>
+            <option value="Call Booked">Call Booked</option>
+            <option value="Won">Won</option>
+            <option value="Skipped">Skipped</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="tabEmail">Email Readiness</label>
+          <select id="tabEmail" [ngModel]="filterEmailReady()" (ngModelChange)="filterEmailReady.set($event)">
+            <option value="">All Leads</option>
+            <option value="ready">Valid Email + Template Ready</option>
+            <option value="has_email">Has Email</option>
+            <option value="no_email">No Email Yet</option>
+            <option value="drafted">Template Drafted (Y)</option>
+            <option value="no_draft">No Template Yet</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="tabSearch">Search Leads</label>
+          <input
+            id="tabSearch"
+            type="text"
+            placeholder="Name, email, subject, gap..."
+            [ngModel]="filterKeyword()"
+            (ngModelChange)="filterKeyword.set($event)"
+          />
+        </div>
+      </div>
+    </div>
+
+    <!-- Dispatch Controls -->
     <div class="card" style="margin-bottom: 14px;">
       <div class="actions">
         <div style="min-width: 220px;">
@@ -205,15 +291,16 @@
           </select>
         </div>
         <div style="width: 90px;">
-          <input type="number" min="1" max="50" [ngModel]="sendLimit()" (ngModelChange)="sendLimit.set(+$event || 10)" />
+          <input type="number" min="1" max="50" [ngModel]="sendLimit()" (ngModelChange)="setSendLimit($event)" />
         </div>
-        <button class="primary" [disabled]="!sendBatchName()" (click)="sendBatchAction(false)">Preview Batch Send</button>
-        <button class="ok" [disabled]="!sendBatchName()" (click)="sendBatchAction(true)">Confirm &amp; Send Approved</button>
-        <button class="warn" (click)="sendSearchApprovedAll()">Send Across Ready DB Leads</button>
+        <button class="primary" [disabled]="!sendBatchName() || actionBusy()" (click)="sendBatchAction(false)">Preview Batch Send</button>
+        <button class="ok" [disabled]="!sendBatchName() || actionBusy()" (click)="sendBatchAction(true)">Confirm &amp; Send Approved</button>
+        <button class="warn" [disabled]="actionBusy()" (click)="sendSearchApprovedAll()">Send Across Ready DB Leads</button>
       </div>
     </div>
 
-    <div class="card" style="overflow-x: auto;">
+    <!-- Leads Table -->
+    <div class="card" style="overflow-x: auto; margin-bottom: 16px;">
       <table>
         <thead>
           <tr>
@@ -231,7 +318,7 @@
               <td colspan="6" class="empty-msg">No leads match current dropdown filters.</td>
             </tr>
           }
-          @for (lead of filteredLeads().slice(0, 150); track lead.lead_key) {
+          @for (lead of displayedLeads(); track lead.lead_key) {
             <tr>
               <td><code>{{ lead.lead_key }}</code></td>
               <td>
@@ -251,13 +338,14 @@
                     (ngModelChange)="setPendingLeadStatus(lead.lead_key, $event)"
                   >
                     <option value="Not Sent">Not Sent</option>
+                    <option value="Sending" disabled>Sending</option>
                     <option value="Sent">Sent</option>
                     <option value="Replied">Replied</option>
                     <option value="Call Booked">Call Booked</option>
                     <option value="Won">Won</option>
                     <option value="Skipped">Skipped</option>
                   </select>
-                  <button class="sm" (click)="saveLeadStatus(lead)">Save</button>
+                  <button class="sm" [disabled]="actionBusy()" (click)="saveLeadStatus(lead)">Save</button>
                 </div>
               </td>
               <td>
@@ -266,6 +354,80 @@
                   <div class="sub" style="margin-top: 4px;">{{ lead.email_subject }}</div>
                 } @else {
                   <span class="pill pill-muted">No Draft</span>
+                }
+              </td>
+            </tr>
+          }
+        </tbody>
+      </table>
+    </div>
+
+    <!-- Email Dispatch History & Filters -->
+    <div class="card" style="overflow-x: auto;">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
+        <strong>Email Dispatch History ({{ filteredSentItems().length }} of {{ sentMail().items.length }})</strong>
+        <button class="sm" (click)="resetDispatchFilters()">Reset Dispatch Filters</button>
+      </div>
+      <div class="filter-bar" style="margin-bottom: 12px;">
+        <div class="field">
+          <label for="dBatch">Dispatch Batch</label>
+          <select id="dBatch" [ngModel]="dispatchBatch()" (ngModelChange)="dispatchBatch.set($event)">
+            <option value="">All Dispatch Batches</option>
+            @for (b of dispatchBatchOptions(); track b) {
+              <option [value]="b">{{ b }}</option>
+            }
+          </select>
+        </div>
+        <div class="field">
+          <label for="dReply">Reply State</label>
+          <select id="dReply" [ngModel]="dispatchReplyState()" (ngModelChange)="dispatchReplyState.set($event)">
+            <option value="">All Sent Emails</option>
+            <option value="awaiting">Awaiting Reply</option>
+            <option value="replied">Replied</option>
+          </select>
+        </div>
+        <div class="field">
+          <label for="dQuery">Filter Recipient / Subject</label>
+          <input
+            id="dQuery"
+            type="text"
+            placeholder="Search recipient, business, subject..."
+            [ngModel]="dispatchQuery()"
+            (ngModelChange)="dispatchQuery.set($event)"
+          />
+        </div>
+      </div>
+
+      <table>
+        <thead>
+          <tr>
+            <th>Sent At</th>
+            <th>Business &amp; Batch</th>
+            <th>Recipient</th>
+            <th>Subject</th>
+            <th>Reply Status</th>
+          </tr>
+        </thead>
+        <tbody>
+          @if (filteredSentItems().length === 0) {
+            <tr>
+              <td colspan="5" class="empty-msg">No dispatched emails match your filters.</td>
+            </tr>
+          }
+          @for (item of filteredSentItems(); track item.message_id) {
+            <tr>
+              <td class="sub">{{ item.sent_at.slice(0, 16) }}</td>
+              <td>
+                <strong>{{ item.business || item.lead_key }}</strong>
+                <div class="sub">{{ item.batch }}</div>
+              </td>
+              <td>{{ item.recipient }}</td>
+              <td>{{ item.subject }}</td>
+              <td>
+                @if (item.replied_at) {
+                  <span class="pill pill-ok">Replied</span>
+                } @else {
+                  <span class="pill pill-warn">Awaiting Reply</span>
                 }
               </td>
             </tr>
@@ -341,7 +503,7 @@
           (ngModelChange)="impDesc.set($event)"
         ></textarea>
         <div style="margin-top: 8px;">
-          <button class="primary inline-btn" (click)="submitManualImport()">Save Manual Job → MongoDB</button>
+          <button class="primary inline-btn" [disabled]="actionBusy()" (click)="submitManualImport()">Save Manual Job → MongoDB</button>
         </div>
       </div>
     </div>
@@ -416,7 +578,7 @@
           <input id="iSkills" [ngModel]="ideaSkills()" (ngModelChange)="ideaSkills.set($event)" />
         </div>
         <div style="margin-top: 10px;">
-          <button class="primary inline-btn" (click)="submitIdea()">Run getIdea → MongoDB</button>
+          <button class="primary inline-btn" [disabled]="actionBusy()" (click)="submitIdea()">Run getIdea → MongoDB</button>
         </div>
       </div>
 
@@ -438,7 +600,13 @@
             <div><strong>Problem:</strong> {{ idea.problem }}</div>
             <div class="sub" style="margin-top: 4px;">
               Target ARR: ${{ (idea.step_3_flippa.projection_at_target_mrr?.target_arr_usd ?? 0).toLocaleString() }}
+              @if (idea.step_3_flippa.projection_at_target_mrr?.estimated_sale_range_by_arr_usd; as saleRng) {
+                <span> · Flippa Sale Range: ${{ (saleRng[0] ?? 0).toLocaleString() }}–${{ (saleRng[1] ?? 0).toLocaleString() }}</span>
+              }
             </div>
+            @if (idea.step_2_trustmrr.note) {
+              <div class="sub" style="margin-top: 4px;">TrustMRR: {{ idea.step_2_trustmrr.note }}</div>
+            }
             <div class="actions" style="margin-top: 8px;">
               @if (api.isSafeHttpUrl(idea.step_2_trustmrr.explore_url)) {
                 <a class="pill pill-accent" [href]="idea.step_2_trustmrr.explore_url" target="_blank" rel="noopener noreferrer">TrustMRR</a>
@@ -458,8 +626,15 @@
                 <option value="dropped">dropped</option>
               </select>
               <input placeholder="Chosen wedge angle..." [ngModel]="ideaEditAngle()" (ngModelChange)="ideaEditAngle.set($event)" />
-              <button class="primary sm inline-btn" (click)="saveIdeaStage()">Save Stage</button>
+              <button class="primary sm inline-btn" [disabled]="actionBusy()" (click)="saveIdeaStage()">Save Stage</button>
             </div>
+            @if (idea.step_5_validation.checklist?.length) {
+              <ul class="sub" style="margin: 10px 0 0; padding-left: 18px;">
+                @for (chk of idea.step_5_validation.checklist; track chk) {
+                  <li>{{ chk }}</li>
+                }
+              </ul>
+            }
           </div>
         } @else {
           <div class="empty-msg">Submit a problem on the left to evaluate TrustMRR, Flippa, and IdeaBrowser steps.</div>
@@ -490,7 +665,7 @@
           <input id="lgD" [ngModel]="lgDisclosure()" (ngModelChange)="lgDisclosure.set($event)" />
         </div>
         <div style="margin-top: 10px;">
-          <button class="primary inline-btn" (click)="submitLeadGen()">Build 6-Step Plan → MongoDB</button>
+          <button class="primary inline-btn" [disabled]="actionBusy()" (click)="submitLeadGen()">Build 6-Step Plan → MongoDB</button>
         </div>
       </div>
 
@@ -516,16 +691,16 @@
             </div>
             <div class="sub" style="margin-top: 4px;">{{ site.connector_disclosure }}</div>
             <div class="actions" style="margin-top: 10px;">
-              <button class="sm" (click)="patchSelectedSite({ domain_purchased: true, status: 'domain_bought' })">
+              <button class="sm" [disabled]="actionBusy()" (click)="patchSelectedSite({ domain_purchased: true, status: 'domain_bought' })">
                 {{ site.domain_purchased ? 'Domain Purchased ✓' : 'Mark Domain Bought' }}
               </button>
-              <button class="sm" (click)="patchSelectedSite({ google_search_console_submitted: true, status: 'gsc_submitted' })">
+              <button class="sm" [disabled]="actionBusy()" (click)="patchSelectedSite({ google_search_console_submitted: true, status: 'gsc_submitted' })">
                 {{ site.google_search_console_submitted ? 'GSC Submitted ✓' : 'Mark GSC Submitted' }}
               </button>
-              <button class="sm ok" (click)="patchSelectedSite({ free_trial_calls_given: (site.free_trial_calls_given || 0) + 1, status: 'first_calls_free' })">
+              <button class="sm ok" [disabled]="actionBusy()" (click)="patchSelectedSite({ free_trial_calls_given: (site.free_trial_calls_given || 0) + 1, status: 'first_calls_free' })">
                 +1 Free Call ({{ site.free_trial_calls_given }})
               </button>
-              <button class="sm primary" (click)="patchSelectedSite({ status: 'rented_monthly' })">
+              <button class="sm primary" [disabled]="actionBusy()" (click)="patchSelectedSite({ status: 'rented_monthly' })">
                 Mark Rented ($/mo)
               </button>
             </div>
@@ -546,8 +721,8 @@ Direct Answer: {{ site.qa_pages[0].first_line_answer }}
 
 <!-- SAFE EMAIL DRAFT MODAL -->
 @if (selectedLeadModal(); as modalLead) {
-  <div class="modal-backdrop">
-    <div class="modal-card">
+  <div class="modal-backdrop" (click)="selectedLeadModal.set(null)">
+    <div class="modal-card" role="dialog" aria-modal="true" (click)="$event.stopPropagation()">
       <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
         <strong>{{ modalLead.name }} — {{ modalLead.email_subject }}</strong>
         <button class="sm" (click)="selectedLeadModal.set(null)">Close</button>
@@ -559,7 +734,7 @@ Direct Answer: {{ site.qa_pages[0].first_line_answer }}
       <div class="toolbar" style="margin-top: 12px;">
         <button
           class="ok"
-          [disabled]="!(modalLead.email && modalLead.email.includes('@') && modalLead.status === 'Not Sent')"
+          [disabled]="actionBusy() || !(modalLead.email && modalLead.email.includes('@') && modalLead.status === 'Not Sent')"
           (click)="sendSingleLeadFromModal(modalLead)"
         >
           Send Approved Email Now

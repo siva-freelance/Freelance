@@ -73,7 +73,7 @@ export interface SourceCatalogStatus {
   source: string;
   url: string;
   mode: string;
-  status: 'ok' | 'auth_required' | 'blocked' | 'manual_only' | 'error';
+  status: 'ok' | 'auth_required' | 'blocked' | 'manual_only' | 'error' | 'pending';
   eligible_count: number;
   note: string;
   error: string;

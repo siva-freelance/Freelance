@@ -23,8 +23,16 @@ export class OutreachApiService {
     if (typeof url !== 'string') {
       return false;
     }
-    const lower = url.trim().toLowerCase();
-    return lower.startsWith('http://') || lower.startsWith('https://');
+    const cleaned = url.trim();
+    if (!cleaned || cleaned.includes('\r') || cleaned.includes('\n')) {
+      return false;
+    }
+    try {
+      const parsed = new URL(cleaned);
+      return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && Boolean(parsed.host);
+    } catch {
+      return false;
+    }
   }
 
   getHealth(): Observable<HealthResponse> {
