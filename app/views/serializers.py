@@ -2,11 +2,23 @@
 
 from typing import Any
 
-from app.models.dtos import JobProposalDTO, LeadResponseDTO
+from app.models.dtos import JobProposalDTO, LeadResponseDTO, is_safe_http_url
+
+
+def _coerce_str_list(value: Any) -> list[str]:
+    if value is None:
+        return []
+    if isinstance(value, str):
+        return [value] if value.strip() else []
+    if isinstance(value, (list, tuple, set)):
+        return [str(v) for v in value if v is not None]
+    return [str(value)]
 
 
 def serialize_lead(doc: dict[str, Any]) -> dict[str, Any]:
     """Validate and normalize a MongoDB lead document through LeadResponseDTO."""
+    raw_link = doc.get("website_or_link", "")
+    safe_link = raw_link if is_safe_http_url(raw_link) else ""
     dto = LeadResponseDTO(
         lead_key=doc.get("lead_key", ""),
         batch=doc.get("batch", ""),
@@ -18,8 +30,8 @@ def serialize_lead(doc: dict[str, Any]) -> dict[str, Any]:
         channel=doc.get("channel", ""),
         email=doc.get("email", ""),
         email_status=doc.get("email_status", ""),
-        website_or_link=doc.get("website_or_link", ""),
-        problems=list(doc.get("problems") or []),
+        website_or_link=safe_link,
+        problems=_coerce_str_list(doc.get("problems")),
         message_ready=doc.get("message_ready", "N"),
         email_subject=doc.get("email_subject", ""),
         email_body=doc.get("email_body", ""),
@@ -36,9 +48,11 @@ def serialize_lead(doc: dict[str, Any]) -> dict[str, Any]:
 
 def serialize_proposal(doc: dict[str, Any]) -> dict[str, Any]:
     """Validate and normalize a MongoDB freelance project proposal through JobProposalDTO."""
+    raw_url = doc.get("project_url", "")
+    safe_url = raw_url if is_safe_http_url(raw_url) else "https://invalid.local/"
     dto = JobProposalDTO(
         source=doc.get("source") or "PeoplePerHour",
-        project_url=doc.get("project_url", ""),
+        project_url=safe_url,
         title=doc.get("title", ""),
         country=doc.get("country", ""),
         city=doc.get("city", ""),

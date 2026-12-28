@@ -33,6 +33,10 @@
     }
     h1 { margin: 0; font-size: 1.5rem; }
     .sub { color: var(--muted); font-size: 0.9rem; }
+    .banner-err {
+      background: rgba(239,68,68,.15); border: 1px solid var(--bad); color: #fecaca;
+      padding: 12px 16px; border-radius: 8px; margin-bottom: 18px;
+    }
     .grid {
       display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
       gap: 14px; margin-bottom: 24px;
@@ -52,7 +56,8 @@
     }
     button { cursor: pointer; font-weight: 600; }
     button.primary { background: #0284c7; border-color: #0369a1; }
-    button:hover { opacity: 0.92; }
+    button:disabled { opacity: 0.45; cursor: not-allowed; }
+    button:hover:not(:disabled) { opacity: 0.92; }
     .pill {
       display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 0.75rem; font-weight: 600;
     }
@@ -88,6 +93,12 @@
       </div>
     </header>
 
+    {% if db_error %}
+    <div class="banner-err">
+      <strong>{{ db_error }}</strong> — Showing degraded empty state until MongoDB Atlas is reachable.
+    </div>
+    {% endif %}
+
     <div class="grid">
       <div class="card">
         <div class="metric-label">Total Leads in DB</div>
@@ -102,19 +113,24 @@
         <div class="metric-value">{{ sent_summary.replied }}</div>
       </div>
       <div class="card">
-        <div class="metric-label">PPH Proposals</div>
-        <div class="metric-value">{{ proposals|length }}</div>
+        <div class="metric-label">Actionable Job Drafts</div>
+        <div class="metric-value">{{ actionable_proposal_count }}</div>
       </div>
     </div>
 
     <div class="actions card">
-      <select id="batchSelect">
-        {% for b, cnt in lead_summary.by_batch.items() %}
-        <option value="{{ b }}">{{ b }} ({{ cnt }})</option>
-        {% endfor %}
+      <select id="batchSelect" {% if not lead_summary.by_batch %}disabled{% endif %}>
+        {% if lead_summary.by_batch %}
+          {% for b, cnt in lead_summary.by_batch.items() %}
+          <option value="{{ b }}">{{ b }} ({{ cnt }})</option>
+          {% endfor %}
+        {% else %}
+          <option value="">No batches in DB</option>
+        {% endif %}
       </select>
-      <button class="primary" onclick="runDrySend()">Preview Batch Send (Dry-Run)</button>
+      <button class="primary" onclick="runDrySend()" {% if not lead_summary.by_batch %}disabled{% endif %}>Preview Batch Send (Dry-Run)</button>
       <button onclick="runAction('/api/outreach/check-replies', 'POST')">Check Gmail Replies</button>
+      <button onclick="runAction('/api/outreach/followups?after_days=3', 'GET')">Due Follow-ups (3d+)</button>
       <select id="sourceSelect">
         <option value="all">All Auto Sources (PPH + Twine)</option>
         <option value="peopleperhour">PeoplePerHour only</option>
@@ -146,8 +162,8 @@
             <td>
               <strong>{{ lead.name }}</strong><br/>
               <span class="sub">{{ lead.category }}</span>
-              {% if lead.website_or_link %}
-              · <a href="{{ lead.website_or_link }}" target="_blank" rel="noopener">link</a>
+              {% if lead.website_or_link and (lead.website_or_link.startswith('http://') or lead.website_or_link.startswith('https://')) %}
+              · <a href="{{ lead.website_or_link }}" target="_blank" rel="noopener noreferrer">link</a>
               {% endif %}
             </td>
             <td>{{ lead.location }}</td>
@@ -175,7 +191,12 @@
             <span class="pill pill-muted">{{ p.source }}</span>
             <strong>{{ p.title }}</strong>
           </div>
-          <div class="sub">{{ p.budget or 'Budget N/A' }} · {{ p.country }} · <a href="{{ p.project_url }}" target="_blank" rel="noopener">Open Link</a></div>
+          <div class="sub">
+            {{ p.budget or 'Budget N/A' }} · {{ p.country }}
+            {% if p.project_url and (p.project_url.startswith('http://') or p.project_url.startswith('https://')) %}
+            · <a href="{{ p.project_url }}" target="_blank" rel="noopener noreferrer">Open Link</a>
+            {% endif %}
+          </div>
         </div>
         <div class="sub" style="margin-top:4px;">{{ p.reason }}</div>
         <pre>{{ p.proposal_body }}</pre>
@@ -202,6 +223,7 @@
     }
     function runDrySend() {
       const batch = document.getElementById('batchSelect').value;
+      if (!batch) return;
       runAction('/api/outreach/send', 'POST', { batch, limit: 10, dry_run: true });
     }
     function runScan() {

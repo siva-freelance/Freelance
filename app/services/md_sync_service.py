@@ -5,6 +5,7 @@ from pathlib import Path
 import re
 from typing import Any
 
+from app.models.dtos import is_safe_http_url
 from app.models.repositories import LeadRepository
 
 
@@ -71,6 +72,7 @@ def _parse_local_batch_md(md_path: Path, batch_name: str, now_iso: str) -> list[
             continue
         info = by_name[name]
         dr = drafts.get(name, {})
+        link = info["source_url"] if is_safe_http_url(info["source_url"]) else ""
         docs.append({
             "lead_key": f"{batch_name}:{rank}",
             "batch": batch_name,
@@ -83,7 +85,7 @@ def _parse_local_batch_md(md_path: Path, batch_name: str, now_iso: str) -> list[
             "email": info["email"],
             "email_status": "Email Found",
             "presence_label": info["platform"],
-            "website_or_link": info["source_url"],
+            "website_or_link": link,
             "problems": [rm.group(4).strip(), rm.group(5).strip()],
             "message_ready": "Y" if dr else "N",
             "email_subject": dr.get("subject", ""),

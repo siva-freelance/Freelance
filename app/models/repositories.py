@@ -1,7 +1,7 @@
 """MongoDB repositories encapsulating all database reads and atomic/idempotent writes."""
 
 from typing import Any
-from pymongo import UpdateOne
+from pymongo import ReturnDocument, UpdateOne
 from pymongo.database import Database
 
 
@@ -24,9 +24,9 @@ class LeadRepository:
         if status:
             query["status"] = status
         if has_email is True:
-            query["email"] = {"$ne": ""}
+            query["email"] = {"$type": "string", "$ne": ""}
         elif has_email is False:
-            query["email"] = ""
+            query["$or"] = [{"email": ""}, {"email": None}, {"email": {"$exists": False}}]
         cursor = self._col.find(query, {"_id": 0}).sort([("batch", 1), ("rank", 1)]).limit(limit)
         return list(cursor)
 
@@ -36,21 +36,57 @@ class LeadRepository:
     def find_ready_to_send(self, batch: str) -> list[dict[str, Any]]:
         query = {
             "batch": batch,
-            "email": {"$ne": ""},
-            "email_body": {"$ne": ""},
+            "email": {"$type": "string", "$ne": ""},
+            "email_body": {"$type": "string", "$ne": ""},
+            "email_subject": {"$type": "string", "$ne": ""},
             "status": "Not Sent",
         }
         return list(self._col.find(query, {"_id": 0}).sort("rank", 1))
 
+    def claim_for_send(self, lead_key: str) -> dict[str, Any] | None:
+        """Atomically transition a lead from Not Sent -> Sending to prevent duplicate sends."""
+        return self._col.find_one_and_update(
+            {"lead_key": lead_key, "status": "Not Sent"},
+            {"$set": {"status": "Sending"}},
+            projection={"_id": 0},
+            return_document=ReturnDocument.AFTER,
+        )
+
+    @staticmethod
+    def _split_upsert_doc(doc: dict[str, Any]) -> tuple[dict[str, Any], dict[str, Any]]:
+        mutable = dict(doc)
+        initial_status = mutable.pop("status", "Not Sent")
+        initial_next_step = mutable.pop("next_step", "")
+        on_insert: dict[str, Any] = {"status": initial_status}
+        if initial_next_step:
+            on_insert["next_step"] = initial_next_step
+        return mutable, on_insert
+
     def upsert_many(self, docs: list[dict[str, Any]]) -> int:
+        """Upsert lead profiles while preserving workflow status/next_step on existing records."""
         if not docs:
             return 0
-        ops = [UpdateOne({"lead_key": d["lead_key"]}, {"$set": d}, upsert=True) for d in docs]
+        ops = []
+        for doc in docs:
+            mutable, on_insert = self._split_upsert_doc(doc)
+            ops.append(
+                UpdateOne(
+                    {"lead_key": doc["lead_key"]},
+                    {"$set": mutable, "$setOnInsert": on_insert},
+                    upsert=True,
+                )
+            )
         res = self._col.bulk_write(ops)
         return res.upserted_count + res.matched_count
 
     def upsert_one(self, doc: dict[str, Any]) -> dict[str, Any]:
-        self._col.update_one({"lead_key": doc["lead_key"]}, {"$set": doc}, upsert=True)
+        """Upsert one lead while preserving existing workflow status/next_step."""
+        mutable, on_insert = self._split_upsert_doc(doc)
+        self._col.update_one(
+            {"lead_key": doc["lead_key"]},
+            {"$set": mutable, "$setOnInsert": on_insert},
+            upsert=True,
+        )
         return self.get_by_key(doc["lead_key"]) or doc
 
     def update_fields(self, lead_key: str, fields: dict[str, Any]) -> dict[str, Any] | None:
@@ -58,6 +94,18 @@ class LeadRepository:
         if res.matched_count == 0:
             return None
         return self.get_by_key(lead_key)
+
+    def mark_replied_if_sent(self, lead_key: str, fields: dict[str, Any]) -> dict[str, Any] | None:
+        """Mark lead Replied only if currently Sent or Sending (never downgrade Call Booked/Won)."""
+        return self._col.find_one_and_update(
+            {"lead_key": lead_key, "status": {"$in": ["Sent", "Sending"]}},
+            {"$set": fields},
+            projection={"_id": 0},
+            return_document=ReturnDocument.AFTER,
+        )
+
+    def count_total(self) -> int:
+        return self._col.count_documents({})
 
     def count_summary(self) -> dict[str, Any]:
         total = self._col.count_documents({})
@@ -81,7 +129,7 @@ class LeadRepository:
 
 
 class PphRepository:
-    """Persistence operations for PeoplePerHour `pph_projects` and `pph_proposals` collections."""
+    """Persistence operations for freelance `pph_projects` and `pph_proposals` collections."""
 
     def __init__(self, db: Database) -> None:
         self._projects = db["pph_projects"]
@@ -105,16 +153,23 @@ class PphRepository:
         return res.upserted_count + res.matched_count
 
     def upsert_proposals(self, proposals: list[dict[str, Any]], timestamp: str) -> int:
+        """Upsert scored proposals while preserving manual workflow status on existing docs."""
         if not proposals:
             return 0
-        ops = [
-            UpdateOne(
-                {"project_url": p["project_url"]},
-                {"$set": {**p, "updated_at": timestamp}},
-                upsert=True,
+        ops = []
+        for p in proposals:
+            mutable = dict(p)
+            initial_status = mutable.pop("status", "draft")
+            ops.append(
+                UpdateOne(
+                    {"project_url": p["project_url"]},
+                    {
+                        "$set": {**mutable, "updated_at": timestamp},
+                        "$setOnInsert": {"status": initial_status},
+                    },
+                    upsert=True,
+                )
             )
-            for p in proposals
-        ]
         res = self._proposals.bulk_write(ops)
         return res.upserted_count + res.matched_count
 
@@ -134,8 +189,12 @@ class PphRepository:
             query["country"] = country
         return list(self._proposals.find(query, {"_id": 0}).sort([("score", -1), ("title", 1)]).limit(limit))
 
-    def count_proposals(self) -> int:
-        return self._proposals.count_documents({})
+    def count_projects(self) -> int:
+        return self._projects.count_documents({})
+
+    def count_proposals(self, actionable_only: bool = False) -> int:
+        query = {"tier": {"$ne": "skip"}} if actionable_only else {}
+        return self._proposals.count_documents(query)
 
 
 class SentMailRepository:
@@ -173,3 +232,6 @@ class PlaybookRepository:
 
     def get_by_key(self, playbook_key: str) -> dict[str, Any] | None:
         return self._col.find_one({"playbook_key": playbook_key}, {"_id": 0})
+
+    def count_total(self) -> int:
+        return self._col.count_documents({})

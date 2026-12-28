@@ -2,6 +2,7 @@
 
 from datetime import datetime, timedelta, timezone
 from html.parser import HTMLParser
+import http.client
 from json import JSONDecoder
 import random
 import re
@@ -10,6 +11,8 @@ from typing import Any, Callable
 from urllib.error import HTTPError, URLError
 from urllib.parse import urljoin
 from urllib.request import Request, urlopen
+
+from pydantic import ValidationError
 
 from app.config.settings import Settings
 from app.models.dtos import (
@@ -20,6 +23,7 @@ from app.models.dtos import (
     ProjectListingDTO,
     SourceCatalogItemDTO,
     SourceStatusDTO,
+    is_safe_http_url,
     normalize_country_value,
 )
 from app.models.repositories import PphRepository
@@ -213,19 +217,24 @@ class PphService:
         self._fetcher = fetcher or self._default_fetch_url
 
     def get_source_catalog(self) -> list[SourceCatalogItemDTO]:
+        """Return all 16 automatic and manual discovery platforms matching baseline catalog."""
         return [
             SourceCatalogItemDTO(name="PeoplePerHour", url=self._settings.pph_source_url, mode="automatic"),
             SourceCatalogItemDTO(name="Twine", url=self._settings.twine_source_url, mode="automatic"),
-            SourceCatalogItemDTO(name="Upwork", url="https://www.upwork.com/nx/search/jobs/", mode="manual_dto", note="Account filters; import via POST /api/jobs/import"),
+            SourceCatalogItemDTO(name="Fiverr", url="https://www.fiverr.com/categories/programming-tech", mode="manual_dto", note="Client briefs require seller account; import via POST /api/jobs/import"),
+            SourceCatalogItemDTO(name="Upwork", url="https://www.upwork.com/nx/search/jobs/", mode="manual_dto", note="Public page may require account filters; import via POST /api/jobs/import"),
             SourceCatalogItemDTO(name="Contra", url="https://contra.com/opportunities", mode="manual_dto", note="Account required"),
-            SourceCatalogItemDTO(name="Guru", url="https://www.guru.com/d/jobs/", mode="manual_dto", note="Import selected briefs via JSON DTO"),
+            SourceCatalogItemDTO(name="Hubstaff Talent", url="https://hubstafftalent.net", mode="manual_review", note="Browse-jobs link needs checking"),
+            SourceCatalogItemDTO(name="Guru", url="https://www.guru.com/d/jobs/", mode="manual_dto", note="Listing access may be restricted; import via POST /api/jobs/import"),
+            SourceCatalogItemDTO(name="Freelancer.com", url="https://www.freelancer.com/jobs/", mode="manual_dto", note="Country/date not reliable in listing"),
             SourceCatalogItemDTO(name="Indie Hackers", url="https://www.indiehackers.com/", mode="manual_discovery", note="Founder discovery; not a job board"),
             SourceCatalogItemDTO(name="Reddit r/forhire", url="https://www.reddit.com/r/forhire/", mode="manual_discovery", note="Review [Hiring] threads directly"),
-            SourceCatalogItemDTO(name="We Work Remotely", url="https://weworkremotely.com/categories/remote-full-stack-programming-jobs", mode="manual_review", note="Mixed FTE and contract posts"),
+            SourceCatalogItemDTO(name="Workana", url="https://www.workana.com/jobs?category=it-programming", mode="manual_dto", note="Account required"),
+            SourceCatalogItemDTO(name="We Work Remotely", url="https://weworkremotely.com/categories/remote-full-stack-programming-jobs", mode="manual_review", note="Mixed employment and contract posts"),
             SourceCatalogItemDTO(name="Product Hunt", url="https://www.producthunt.com/", mode="manual_discovery", note="Founder discovery"),
             SourceCatalogItemDTO(name="Y Combinator companies", url="https://www.ycombinator.com/companies", mode="manual_discovery", note="Founder discovery"),
             SourceCatalogItemDTO(name="LinkedIn Services", url="https://www.linkedin.com/services/", mode="manual_discovery", note="Client discovery/account"),
-            SourceCatalogItemDTO(name="Crunchbase", url="https://www.crunchbase.com/discover/organization.companies", mode="manual_discovery", note="Company discovery"),
+            SourceCatalogItemDTO(name="Crunchbase", url="https://www.crunchbase.com/discover/organization.companies", mode="manual_discovery", note="Company discovery; access may be restricted"),
         ]
 
     @staticmethod
@@ -245,7 +254,7 @@ class PphService:
                 retryable = error.code == 429 or 500 <= error.code < 600
                 if not retryable or attempt == max_attempts - 1:
                     raise
-            except URLError:
+            except (URLError, http.client.HTTPException, TimeoutError, OSError):
                 if attempt == max_attempts - 1:
                     raise
             delay = (2**attempt) + random.uniform(0.1, 0.5)
@@ -279,24 +288,29 @@ class PphService:
             client = proj.get("client")
             if not isinstance(client, dict) or proj.get("item_type") != "job":
                 continue
-            if proj.get("open") is not True or not proj.get("url"):
+            url = proj.get("url")
+            if proj.get("open") is not True or not is_safe_http_url(url):
                 continue
             desc = re.sub(r"\s+", " ", re.sub(r"<[^>]*>", " ", proj.get("proj_desc") or "")).strip()
             budget = proj.get("budget")
             currency = proj.get("currency")
-            dto = ProjectListingDTO(
-                source="PeoplePerHour",
-                country=client.get("country") or "",
-                city=client.get("city") or "",
-                title=proj.get("title") or "",
-                project_type=proj.get("project_type") or "",
-                budget=f"{currency} {budget}" if budget is not None else "",
-                posted_at=proj.get("posted_dt") or "",
-                proposal_count=proj.get("proposalCount"),
-                project_url=proj.get("url") or "",
-                description=desc,
-                status="open",
-            )
+            try:
+                dto = ProjectListingDTO(
+                    source="PeoplePerHour",
+                    country=client.get("country") or "",
+                    city=client.get("city") or "",
+                    title=proj.get("title") or "",
+                    project_type=proj.get("project_type") or "",
+                    budget=f"{currency} {budget}" if budget is not None else "",
+                    posted_at=proj.get("posted_dt") or "",
+                    proposal_count=proj.get("proposalCount"),
+                    project_url=url,
+                    description=desc,
+                    status="open",
+                )
+            except ValidationError:
+                # Skip individual malformed PPH records without aborting the scan
+                continue
             ok, _ = check_listing_eligibility(dto, countries, cutoff)
             if ok:
                 listings.append(dto)
@@ -319,6 +333,8 @@ class PphService:
             if not card["title"] or not card["links"]:
                 continue
             url = urljoin(self._settings.twine_source_url, card["links"][0])
+            if not is_safe_http_url(url):
+                continue
             country = country_in_listing(f"{text} {url}")
             posted_at = relative_posted_at(text)
             if not country or not posted_at:
@@ -327,19 +343,22 @@ class PphService:
                 continue
 
             budget_match = re.search(r"[$£€]\s?[\d,]+(?:\s*[–-]\s*[$£€]?\s?[\d,]+)?", text)
-            dto = ProjectListingDTO(
-                source="Twine",
-                country=country,
-                city="",
-                title=card["title"],
-                project_type="contract",
-                budget=budget_match.group(0) if budget_match else "",
-                posted_at=posted_at,
-                proposal_count="",
-                project_url=url,
-                description=text[:4000],
-                status="open",
-            )
+            try:
+                dto = ProjectListingDTO(
+                    source="Twine",
+                    country=country,
+                    city="",
+                    title=card["title"],
+                    project_type="contract",
+                    budget=budget_match.group(0) if budget_match else "",
+                    posted_at=posted_at,
+                    proposal_count="",
+                    project_url=url,
+                    description=text[:4000],
+                    status="open",
+                )
+            except ValidationError:
+                continue
             ok, _ = check_listing_eligibility(dto, countries, cutoff)
             if ok:
                 listings.append(dto)
@@ -386,7 +405,7 @@ class PphService:
             elif budget_usd > 0:
                 score += 10
             else:
-                score += 12  # Undisclosed budget contract listings (e.g., Twine)
+                score += 12
             stack = cls._extract_stack(text)
             score += min(len(stack) * 6, 24)
             if listing.proposal_count and proposals < 60:
@@ -507,7 +526,7 @@ class PphService:
                 successful_sources += 1
                 collected.extend(found)
                 source_statuses.append(SourceStatusDTO(source=sname, status="ok", eligible_count=len(found)))
-            except (HTTPError, URLError, OSError, ValueError, RuntimeError) as exc:
+            except (HTTPError, URLError, http.client.HTTPException, TimeoutError, OSError, ValueError, RuntimeError) as exc:
                 source_statuses.append(SourceStatusDTO(source=sname, status="error", error=str(exc)))
 
         if successful_sources == 0:

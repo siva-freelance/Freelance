@@ -1,5 +1,6 @@
-"""MongoDB connection manager and index initialization."""
+"""MongoDB connection manager with thread-safe initialization, explicit timeouts, and index setup."""
 
+import threading
 from pymongo import MongoClient
 from pymongo.database import Database
 
@@ -12,17 +13,20 @@ class MongoManager:
     def __init__(self, settings: Settings) -> None:
         self._settings = settings
         self._client: MongoClient | None = None
+        self._lock = threading.Lock()
 
     def connect(self) -> Database:
-        """Open the MongoClient if needed and return the configured database handle."""
+        """Open the MongoClient thread-safely if needed and return the configured database."""
         if not self._settings.mongo_uri:
             raise ValueError("MONGO_STRING is missing in .env; cannot connect to MongoDB.")
         if self._client is None:
-            self._client = MongoClient(
-                self._settings.mongo_uri,
-                serverSelectionTimeoutMS=self._settings.mongo_server_selection_timeout_ms,
-                socketTimeoutMS=self._settings.mongo_socket_timeout_ms,
-            )
+            with self._lock:
+                if self._client is None:
+                    self._client = MongoClient(
+                        self._settings.mongo_uri,
+                        serverSelectionTimeoutMS=self._settings.mongo_server_selection_timeout_ms,
+                        socketTimeoutMS=self._settings.mongo_socket_timeout_ms,
+                    )
         return self._client[self._settings.mongo_db_name]
 
     def ensure_indexes(self) -> None:
@@ -46,6 +50,7 @@ class MongoManager:
 
     def close(self) -> None:
         """Close the underlying MongoClient cleanly."""
-        if self._client is not None:
-            self._client.close()
-            self._client = None
+        with self._lock:
+            if self._client is not None:
+                self._client.close()
+                self._client = None

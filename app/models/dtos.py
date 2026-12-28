@@ -1,6 +1,7 @@
-"""Strict Data Transfer Objects (DTOs) with normalization and domain validation."""
+"""Strict Data Transfer Objects (DTOs) with normalization, URL safety, and domain validation."""
 
-from typing import Literal, Optional
+from typing import Any, Literal, Optional
+from urllib.parse import urlparse
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 
@@ -35,8 +36,22 @@ def normalize_project_type_value(value: str | None) -> str:
     return (value or "").strip().lower().replace("-", "_").replace(" ", "_")
 
 
+def is_safe_http_url(url: str | None) -> bool:
+    """Return True only for absolute http:// or https:// URLs with a valid host."""
+    if not isinstance(url, str) or not url.strip():
+        return False
+    parsed = urlparse(url.strip())
+    return parsed.scheme.lower() in {"http", "https"} and bool(parsed.netloc)
+
+
+def _reject_crlf(value: str, field_name: str) -> str:
+    if "\r" in value or "\n" in value:
+        raise ValueError(f"{field_name} cannot contain CR or LF characters.")
+    return value
+
+
 class StrictDTO(BaseModel):
-    """Base DTO stripping stray string whitespace and forbidding undeclared fields on inputs."""
+    """Base DTO stripping stray string whitespace."""
 
     model_config = ConfigDict(str_strip_whitespace=True)
 
@@ -64,13 +79,30 @@ class LeadCreateDTO(StrictDTO):
     offer_anchor: str = Field(default="")
     next_step: str = Field(default="")
 
+    @field_validator("website_or_link")
+    @classmethod
+    def _validate_website_url(cls, value: str) -> str:
+        if value and not is_safe_http_url(value):
+            raise ValueError("website_or_link must be an http:// or https:// URL")
+        return value
+
+    @field_validator("email")
+    @classmethod
+    def _validate_email_no_crlf(cls, value: str) -> str:
+        return _reject_crlf(value, "email")
+
+    @field_validator("email_subject")
+    @classmethod
+    def _validate_subject_no_crlf(cls, value: str) -> str:
+        return _reject_crlf(value, "email_subject")
+
 
 class LeadStatusUpdateDTO(StrictDTO):
     """DTO to update a lead's pipeline status and notes."""
 
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
 
-    status: Literal["Not Sent", "Sent", "Replied", "Call Booked", "Won", "Skipped"]
+    status: Literal["Not Sent", "Sending", "Sent", "Replied", "Call Booked", "Won", "Skipped"]
     reply_notes: Optional[str] = None
     next_step: Optional[str] = None
 
@@ -137,6 +169,13 @@ class ProjectListingDTO(StrictDTO):
     def _clean_status(cls, v: object) -> str:
         return (str(v) if v is not None else "open").strip().lower() or "open"
 
+    @field_validator("project_url")
+    @classmethod
+    def _validate_http_url(cls, value: str) -> str:
+        if not is_safe_http_url(value):
+            raise ValueError("project_url must be a valid http:// or https:// URL")
+        return value
+
 
 class ManualProjectItemDTO(StrictDTO):
     """Single manually discovered project submitted to the API (replaces manual CSV import)."""
@@ -158,8 +197,8 @@ class ManualProjectItemDTO(StrictDTO):
     @field_validator("project_url")
     @classmethod
     def _require_http_url(cls, value: str) -> str:
-        if not value.startswith(("http://", "https://")):
-            raise ValueError("project_url must start with http:// or https://")
+        if not is_safe_http_url(value):
+            raise ValueError("project_url must be a valid http:// or https:// URL")
         return value
 
     def to_listing_dto(self, default_source: str) -> ProjectListingDTO:
@@ -305,6 +344,59 @@ class ReplyCheckResponseDTO(StrictDTO):
     bounces_seen: int
     replies: list[dict] = Field(default_factory=list)
     bounces: list[dict] = Field(default_factory=list)
+
+
+class SentMailItemDTO(StrictDTO):
+    """Serialized sent email record."""
+
+    message_id: str
+    lead_key: str = ""
+    batch: str = ""
+    business: str = ""
+    recipient: str
+    subject: str
+    sent_at: str
+    replied_at: Optional[str] = None
+    reply_from: str = ""
+    reply_subject: str = ""
+    source: str = ""
+
+
+class SentMailSummaryDTO(StrictDTO):
+    total: int
+    replied: int
+    awaiting: int
+
+
+class SentMailListResponseDTO(StrictDTO):
+    summary: SentMailSummaryDTO
+    items: list[SentMailItemDTO]
+
+
+class FollowupDueDTO(StrictDTO):
+    """Unreplied sent email eligible for manual follow-up."""
+
+    message_id: str
+    lead_key: str = ""
+    business: str = ""
+    recipient: str
+    subject: str
+    sent_at: str
+    age_days: int
+
+
+class FollowupsResponseDTO(StrictDTO):
+    after_days: int
+    due_count: int
+    items: list[FollowupDueDTO]
+
+
+class PlaybookDTO(StrictDTO):
+    playbook_key: str
+    source: str = ""
+    sheet: str = ""
+    rows: list[list[Any]] = Field(default_factory=list)
+    imported_at: str = ""
 
 
 class MdSyncResponseDTO(StrictDTO):

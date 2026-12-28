@@ -1,6 +1,6 @@
 """Settings loader combining pyproject.toml ([tool.freelance_app]) and .env secrets."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 import os
 from pathlib import Path
@@ -58,12 +58,12 @@ class Settings:
     app_env: str
     app_host: str
     app_port: int
-    mongo_uri: str
+    mongo_uri: str = field(repr=False)
     mongo_db_name: str
     mongo_server_selection_timeout_ms: int
     mongo_socket_timeout_ms: int
     gmail_address: str
-    gmail_app_password: str
+    gmail_app_password: str = field(repr=False)
     smtp_host: str
     smtp_port: int
     imap_host: str

@@ -1,6 +1,8 @@
 """Backward-compatible schema exports backed by strict DTOs in app.models.dtos."""
 
 from app.models.dtos import (
+    FollowupDueDTO,
+    FollowupsResponseDTO,
     HealthResponseDTO as HealthResponse,
     JobProposalDTO as PphProposalResponse,
     JobScanRequestDTO as PphScanRequest,
@@ -12,16 +14,22 @@ from app.models.dtos import (
     ManualProjectsImportRequestDTO,
     ManualProjectsImportResponseDTO,
     MdSyncResponseDTO as MdSyncResponse,
+    PlaybookDTO,
     ProjectListingDTO,
     ReplyCheckResponseDTO as ReplyCheckResponse,
     SendBatchItemDTO as SendBatchItem,
     SendBatchRequestDTO as SendBatchRequest,
     SendBatchResponseDTO as SendBatchResponse,
+    SentMailItemDTO,
+    SentMailListResponseDTO,
+    SentMailSummaryDTO,
     SourceCatalogItemDTO,
     SourceStatusDTO,
 )
 
 __all__ = [
+    "FollowupDueDTO",
+    "FollowupsResponseDTO",
     "HealthResponse",
     "LeadCreateRequest",
     "LeadResponse",
@@ -30,6 +38,7 @@ __all__ = [
     "ManualProjectsImportRequestDTO",
     "ManualProjectsImportResponseDTO",
     "MdSyncResponse",
+    "PlaybookDTO",
     "PphProposalResponse",
     "PphScanRequest",
     "PphScanResponse",
@@ -38,6 +47,9 @@ __all__ = [
     "SendBatchItem",
     "SendBatchRequest",
     "SendBatchResponse",
+    "SentMailItemDTO",
+    "SentMailListResponseDTO",
+    "SentMailSummaryDTO",
     "SourceCatalogItemDTO",
     "SourceStatusDTO",
 ]

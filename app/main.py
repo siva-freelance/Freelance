@@ -7,6 +7,7 @@ import time
 import uuid
 
 from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
 from pymongo.errors import PyMongoError
 
 from app.config.settings import Settings, get_settings
@@ -66,6 +67,14 @@ def create_app(
             })
         )
         return response
+
+    @app.exception_handler(PyMongoError)
+    async def mongo_exception_handler(_request: Request, exc: PyMongoError):
+        logger.error(json.dumps({"event": "mongo_error", "error": type(exc).__name__}))
+        return JSONResponse(
+            status_code=503,
+            content={"detail": "MongoDB is currently unavailable.", "error": type(exc).__name__},
+        )
 
     app.include_router(web_router)
     app.include_router(api_router)
