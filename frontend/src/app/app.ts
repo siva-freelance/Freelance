@@ -1,7 +1,7 @@
 import { CommonModule } from '@angular/common';
 import { Component, computed, HostListener, inject, OnInit, signal } from '@angular/core';
 import { FormsModule } from '@angular/forms';
-import { catchError, forkJoin, of } from 'rxjs';
+import { catchError, forkJoin, of, switchMap } from 'rxjs';
 import { BarChartComponent } from './components/bar-chart/bar-chart.component';
 import {
   BarChartRow,
@@ -92,6 +92,14 @@ export class App implements OnInit {
   protected readonly sendLimit = signal(10);
   protected readonly statusEdits = signal<Record<string, LeadStatus>>({});
   protected readonly selectedLeadModal = signal<Lead | null>(null);
+  protected readonly modalDraftLeadKey = signal<string>('');
+  protected readonly modalEmail = signal('');
+  protected readonly modalSubject = signal('');
+  protected readonly modalBody = signal('');
+  protected readonly modalWordCount = computed(() => {
+    const txt = this.modalBody().trim();
+    return txt ? txt.split(/\s+/).length : 0;
+  });
 
   // Manual job import fields
   protected readonly impSource = signal('Upwork');
@@ -306,7 +314,7 @@ export class App implements OnInit {
   @HostListener('document:keydown.escape')
   onEscapeKey(): void {
     if (this.selectedLeadModal() !== null) {
-      this.selectedLeadModal.set(null);
+      this.closeLeadModal();
     }
   }
 
@@ -497,15 +505,94 @@ export class App implements OnInit {
     });
   }
 
+  openLeadModal(lead: Lead): void {
+    this.selectedLeadModal.set(lead);
+    this.modalDraftLeadKey.set(lead.lead_key);
+    this.modalEmail.set(lead.email || '');
+    this.modalSubject.set(lead.email_subject || '');
+    this.modalBody.set(lead.email_body || '');
+  }
+
+  closeLeadModal(): void {
+    this.selectedLeadModal.set(null);
+    this.modalDraftLeadKey.set('');
+    this.modalEmail.set('');
+    this.modalSubject.set('');
+    this.modalBody.set('');
+  }
+
+  protected isModalTemplateDirty(lead: Lead): boolean {
+    if (this.modalDraftLeadKey() !== lead.lead_key) {
+      return false;
+    }
+    return (
+      this.modalEmail().trim() !== (lead.email || '').trim() ||
+      this.modalSubject().trim() !== (lead.email_subject || '').trim() ||
+      this.modalBody().trim() !== (lead.email_body || '').trim()
+    );
+  }
+
+  saveLeadTemplate(lead: Lead): void {
+    if (this.actionBusy()) return;
+    const emailSubject = this.modalSubject().trim();
+    const emailBody = this.modalBody().trim();
+    if (!emailSubject || !emailBody) {
+      this.showLogError({ error: { detail: 'Email subject and body are both required.' } });
+      return;
+    }
+    this.actionBusy.set(true);
+    this.api
+      .updateLeadTemplate(lead.lead_key, {
+        email: this.modalEmail().trim(),
+        email_subject: emailSubject,
+        email_body: emailBody,
+      })
+      .subscribe({
+        next: (updated) => {
+          this.leads.update((items) => items.map((l) => (l.lead_key === updated.lead_key ? updated : l)));
+          this.openLeadModal(updated);
+          this.showLog(updated);
+          this.actionBusy.set(false);
+        },
+        error: (err) => {
+          this.showLogError(err);
+          this.actionBusy.set(false);
+        },
+      });
+  }
+
   sendSingleLeadFromModal(lead: Lead): void {
     if (this.actionBusy()) return;
+    const emailSubject = this.modalSubject().trim();
+    const emailBody = this.modalBody().trim();
+    const shouldSaveFirst = this.isModalTemplateDirty(lead);
+    if (shouldSaveFirst && (!emailSubject || !emailBody)) {
+      this.showLogError({ error: { detail: 'Email subject and body are both required before sending.' } });
+      return;
+    }
     this.actionBusy.set(true);
-    this.api.sendSearchLeads({ lead_key: lead.lead_key, approved: true }).subscribe({
+    const send$ = shouldSaveFirst
+      ? this.api
+          .updateLeadTemplate(lead.lead_key, {
+            email: this.modalEmail().trim(),
+            email_subject: emailSubject,
+            email_body: emailBody,
+          })
+          .pipe(
+            switchMap((updated) => {
+              this.leads.update((items) => items.map((l) => (l.lead_key === updated.lead_key ? updated : l)));
+              this.selectedLeadModal.set(updated);
+              return this.api.sendSearchLeads({ lead_key: updated.lead_key, approved: true });
+            }),
+          )
+      : this.api.sendSearchLeads({ lead_key: lead.lead_key, approved: true });
+
+    send$.subscribe({
       next: (res) => {
         this.showLog(res);
         this.actionBusy.set(false);
         if (res.sent_count >= 1) {
-          this.selectedLeadModal.set(null);
+          this.closeLeadModal();
           this.refreshDashboard();
         }
       },

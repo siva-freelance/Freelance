@@ -264,4 +264,91 @@ describe('App', () => {
 
     httpMock.verify();
   });
+
+  it('opens draft modal to edit and save a lead mail template and chains save-before-send', async () => {
+    const fixture = TestBed.createComponent(App);
+    fixture.detectChanges();
+    flushInitialLoads();
+    await fixture.whenStable();
+    fixture.detectChanges();
+
+    const comp = fixture.componentInstance as unknown as Record<string, any>;
+    const marina = comp['leads']().find((l: any) => l.lead_key === 'agent_chennai_clinics:marina');
+    expect(marina.email_subject).toBe('');
+
+    // Open modal on a lead without a draft yet, type subject/body/email, and click Save Template
+    comp['openLeadModal'](marina);
+    fixture.detectChanges();
+    comp['modalEmail'].set('care@marina.test');
+    comp['modalSubject'].set('Quick booking preview for Marina');
+    comp['modalBody'].set('Hi Marina team, here is a clean mobile preview.');
+    comp['saveLeadTemplate'](marina);
+
+    const patchReq = httpMock.expectOne('/api/leads/agent_chennai_clinics%3Amarina/template');
+    expect(patchReq.request.method).toBe('PATCH');
+    expect(patchReq.request.body).toEqual({
+      email: 'care@marina.test',
+      email_subject: 'Quick booking preview for Marina',
+      email_body: 'Hi Marina team, here is a clean mobile preview.',
+    });
+    const updatedMarina = {
+      ...marina,
+      email: 'care@marina.test',
+      email_subject: 'Quick booking preview for Marina',
+      email_body: 'Hi Marina team, here is a clean mobile preview.',
+      message_ready: 'Y',
+    };
+    patchReq.flush(updatedMarina);
+    fixture.detectChanges();
+
+    expect(comp['leads']().find((l: any) => l.lead_key === 'agent_chennai_clinics:marina').email_subject).toBe(
+      'Quick booking preview for Marina',
+    );
+
+    // Editing again & clicking Send chains PATCH /template first, then POST /api/search/send
+    comp['modalSubject'].set('Final subject line');
+    comp['sendSingleLeadFromModal'](comp['selectedLeadModal']());
+
+    const preSendPatch = httpMock.expectOne('/api/leads/agent_chennai_clinics%3Amarina/template');
+    expect(preSendPatch.request.method).toBe('PATCH');
+    expect(preSendPatch.request.body.email_subject).toBe('Final subject line');
+    preSendPatch.flush({ ...updatedMarina, email_subject: 'Final subject line' });
+
+    const sendReq = httpMock.expectOne('/api/search/send');
+    expect(sendReq.request.method).toBe('POST');
+    expect(sendReq.request.body).toEqual({
+      lead_key: 'agent_chennai_clinics:marina',
+      approved: true,
+    });
+    sendReq.flush({
+      mode: 'live',
+      approved: true,
+      batch: 'agent_chennai_clinics',
+      attempted: 1,
+      sent_count: 1,
+      failed_count: 0,
+      results: [],
+    });
+
+    for (const url of [
+      '/api/leads?limit=300',
+      '/api/outreach/sent?limit=50',
+      '/health',
+      '/api/jobs/proposals?limit=100',
+      '/api/getIdea',
+      '/api/localLeadGen',
+    ]) {
+      for (const req of httpMock.match(url)) {
+        if (url === '/api/outreach/sent?limit=50') {
+          req.flush({ summary: { total: 0, replied: 0, awaiting: 0 }, items: [] });
+        } else if (url === '/health') {
+          req.flush({ status: 'ok', app_name: 'Test', version: '0.1.0', environment: 'test', mongo_connected: true, counts: {}, error: '' });
+        } else {
+          req.flush([]);
+        }
+      }
+    }
+
+    httpMock.verify();
+  });
 });

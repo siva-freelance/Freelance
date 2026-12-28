@@ -460,16 +460,19 @@
     </div>
   </div>
 
-  <!-- SAFE DRAFT MODAL -->
+  <!-- SAFE DRAFT & TEMPLATE EDITOR MODAL -->
   <div id="draftModal" class="modal-backdrop">
     <div class="modal-card">
       <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
         <strong id="modalTitle">Draft Preview</strong>
         <button class="sm" onclick="closeModal()">Close</button>
       </div>
-      <div class="sub" id="modalMeta"></div>
-      <pre id="modalBody" style="max-height:360px;"></pre>
+      <div class="sub" id="modalMeta" style="margin-bottom:10px;"></div>
+      <div class="field" style="margin-bottom:8px;"><label>Recipient Email</label><input id="modalEmail" type="email" placeholder="client@example.com"></div>
+      <div class="field" style="margin-bottom:8px;"><label>Subject</label><input id="modalSubject" type="text"></div>
+      <div class="field"><label>Email Body</label><textarea id="modalBody" rows="8" style="max-height:320px;"></textarea></div>
       <div class="toolbar" style="margin-top:12px;">
+        <button class="primary" id="modalSaveBtn">Save Template</button>
         <button class="ok" id="modalSendBtn">Send Approved Email Now</button>
       </div>
     </div>
@@ -806,13 +809,10 @@
 
         const tdActions = el('td');
         const actRow = el('div', { className: 'inline-row' });
-        if (lead.email_body && lead.email_subject) {
-          const viewBtn = el('button', { className: 'sm primary' }, 'View Draft');
-          viewBtn.onclick = () => openDraftModal(lead);
-          actRow.appendChild(viewBtn);
-        } else {
-          actRow.appendChild(el('span', { className: 'pill pill-muted' }, 'No Draft'));
-        }
+        const draftLabel = (lead.email_body && lead.email_subject) ? 'Edit / View Draft' : 'Draft Email';
+        const draftBtn = el('button', { className: (lead.email_body && lead.email_subject) ? 'sm primary' : 'sm' }, draftLabel);
+        draftBtn.onclick = () => openDraftModal(lead);
+        actRow.appendChild(draftBtn);
         tdActions.appendChild(actRow);
         if (lead.email_subject) tdActions.appendChild(el('div', { className: 'sub', style: 'margin-top:4px;' }, lead.email_subject));
         tr.appendChild(tdActions);
@@ -961,12 +961,35 @@
     }
 
     function openDraftModal(lead) {
-      document.getElementById('modalTitle').textContent = `${lead.name} — ${lead.email_subject || 'Draft'}`;
-      document.getElementById('modalMeta').textContent = `Key: ${lead.lead_key} · To: ${lead.email || 'No email found'} · Status: ${lead.status}`;
-      document.getElementById('modalBody').textContent = lead.email_body || '';
+      document.getElementById('modalTitle').textContent = `${lead.name} — Mail Template`;
+      document.getElementById('modalMeta').textContent = `Key: ${lead.lead_key} · Status: ${lead.status}`;
+      const emailInput = document.getElementById('modalEmail');
+      const subjInput = document.getElementById('modalSubject');
+      const bodyInput = document.getElementById('modalBody');
+      emailInput.value = lead.email || '';
+      subjInput.value = lead.email_subject || '';
+      bodyInput.value = lead.email_body || '';
+
+      async function persistModalEdits() {
+        const updated = await runAction(`/api/leads/${encodeURIComponent(lead.lead_key)}/template`, 'PATCH', {
+          email: emailInput.value.trim(),
+          email_subject: subjInput.value.trim(),
+          email_body: bodyInput.value.trim()
+        });
+        if (updated) {
+          Object.assign(lead, updated);
+          applyFilters();
+          return updated;
+        }
+        return null;
+      }
+
+      document.getElementById('modalSaveBtn').onclick = () => persistModalEdits();
       const sendBtn = document.getElementById('modalSendBtn');
-      sendBtn.disabled = !(lead.email && lead.email.includes('@') && lead.status === 'Not Sent');
+      sendBtn.disabled = lead.status !== 'Not Sent';
       sendBtn.onclick = async () => {
+        const saved = await persistModalEdits();
+        if (!saved) return;
         const res = await runAction('/api/search/send', 'POST', { lead_key: lead.lead_key, approved: true });
         if (res && res.sent_count >= 1) {
           lead.status = 'Sent';

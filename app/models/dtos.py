@@ -121,6 +121,28 @@ class LeadStatusUpdateDTO(StrictDTO):
     next_step: Optional[str] = None
 
 
+class LeadTemplateUpdateDTO(StrictDTO):
+    """DTO to edit a lead's outreach email template and optional contact email in MongoDB."""
+
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    email_subject: str = Field(..., min_length=1, max_length=200)
+    email_body: str = Field(..., min_length=1, max_length=4000)
+    email: Optional[str] = Field(default=None, max_length=200)
+
+    @field_validator("email_subject")
+    @classmethod
+    def _validate_subject_no_crlf(cls, value: str) -> str:
+        return _reject_crlf(value, "email_subject")
+
+    @field_validator("email")
+    @classmethod
+    def _validate_email_no_crlf(cls, value: Optional[str]) -> Optional[str]:
+        if value is not None:
+            return _reject_crlf(value, "email")
+        return value
+
+
 class LeadResponseDTO(StrictDTO):
     """Serialized lead DTO returned by API and view serializers."""
 

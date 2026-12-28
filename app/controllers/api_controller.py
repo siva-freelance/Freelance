@@ -34,6 +34,7 @@ from app.models.dtos import (
     LeadCreateDTO,
     LeadResponseDTO,
     LeadStatusUpdateDTO,
+    LeadTemplateUpdateDTO,
     LocalLeadGenCreateDTO,
     LocalLeadGenResponseDTO,
     LocalLeadGenUpdateDTO,
@@ -131,6 +132,22 @@ def update_lead_status(
     """Update a lead's pipeline status and notes."""
     try:
         updated = service.update_lead_status(lead_key, payload)
+        return serialize_lead(updated)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.patch("/api/leads/{lead_key:path}/template", response_model=LeadResponseDTO, tags=["Leads"])
+def update_lead_template(
+    lead_key: str,
+    payload: LeadTemplateUpdateDTO,
+    service: OutreachService = Depends(get_outreach_service),
+) -> dict:
+    """Save edited outreach subject/body template (and optional recipient email) for a lead in MongoDB."""
+    try:
+        updated = service.update_lead_template(lead_key, payload)
         return serialize_lead(updated)
     except LookupError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc

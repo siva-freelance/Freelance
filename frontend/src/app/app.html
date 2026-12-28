@@ -350,10 +350,10 @@
               </td>
               <td>
                 @if (lead.email_body && lead.email_subject) {
-                  <button class="sm primary" (click)="selectedLeadModal.set(lead)">View Draft</button>
+                  <button class="sm primary" (click)="openLeadModal(lead)">Edit / View Draft</button>
                   <div class="sub" style="margin-top: 4px;">{{ lead.email_subject }}</div>
                 } @else {
-                  <span class="pill pill-muted">No Draft</span>
+                  <button class="sm" (click)="openLeadModal(lead)">Draft Email</button>
                 }
               </td>
             </tr>
@@ -719,25 +719,62 @@ Direct Answer: {{ site.qa_pages[0].first_line_answer }}
   }
 </div>
 
-<!-- SAFE EMAIL DRAFT MODAL -->
+<!-- SAFE EMAIL DRAFT & TEMPLATE EDITOR MODAL -->
 @if (selectedLeadModal(); as modalLead) {
-  <div class="modal-backdrop" (click)="selectedLeadModal.set(null)">
+  <div class="modal-backdrop" (click)="closeLeadModal()">
     <div class="modal-card" role="dialog" aria-modal="true" (click)="$event.stopPropagation()">
       <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
-        <strong>{{ modalLead.name }} — {{ modalLead.email_subject }}</strong>
-        <button class="sm" (click)="selectedLeadModal.set(null)">Close</button>
+        <strong>{{ modalLead.name }} — Mail Template</strong>
+        <button class="sm" (click)="closeLeadModal()">Close</button>
       </div>
-      <div class="sub">
-        Key: {{ modalLead.lead_key }} · To: {{ modalLead.email || 'No email found' }} · Status: {{ modalLead.status }}
+      <div class="sub" style="margin-bottom: 10px;">
+        Key: {{ modalLead.lead_key }} · Status: {{ modalLead.status }} ·
+        <span [class.pill-warn]="modalWordCount() >= 80">Word count: {{ modalWordCount() }}</span>
       </div>
-      <pre style="max-height: 360px;">{{ modalLead.email_body }}</pre>
+      <div class="field" style="margin-bottom: 8px;">
+        <label for="mEmail">Recipient Email</label>
+        <input
+          id="mEmail"
+          type="email"
+          placeholder="client@example.com"
+          [ngModel]="modalEmail()"
+          (ngModelChange)="modalEmail.set($event)"
+        />
+      </div>
+      <div class="field" style="margin-bottom: 8px;">
+        <label for="mSubj">Email Subject</label>
+        <input
+          id="mSubj"
+          type="text"
+          placeholder="Quick mobile booking idea"
+          [ngModel]="modalSubject()"
+          (ngModelChange)="modalSubject.set($event)"
+        />
+      </div>
+      <div class="field">
+        <label for="mBody">Email Body Template</label>
+        <textarea
+          id="mBody"
+          rows="8"
+          placeholder="Write tailored outreach message..."
+          [ngModel]="modalBody()"
+          (ngModelChange)="modalBody.set($event)"
+        ></textarea>
+      </div>
       <div class="toolbar" style="margin-top: 12px;">
         <button
+          class="primary"
+          [disabled]="actionBusy() || !modalSubject().trim() || !modalBody().trim() || modalLead.status === 'Sending'"
+          (click)="saveLeadTemplate(modalLead)"
+        >
+          Save Template
+        </button>
+        <button
           class="ok"
-          [disabled]="actionBusy() || !(modalLead.email && modalLead.email.includes('@') && modalLead.status === 'Not Sent')"
+          [disabled]="actionBusy() || !(modalEmail().trim().includes('@') && modalSubject().trim() && modalBody().trim() && modalLead.status === 'Not Sent')"
           (click)="sendSingleLeadFromModal(modalLead)"
         >
-          Send Approved Email Now
+          {{ isModalTemplateDirty(modalLead) ? 'Save & Send Approved Email' : 'Send Approved Email Now' }}
         </button>
       </div>
     </div>

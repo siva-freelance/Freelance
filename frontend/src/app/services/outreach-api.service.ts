@@ -49,6 +49,14 @@ export class OutreachApiService {
     return this.http.patch<Lead>(`/api/leads/${safeKey}/status`, { status });
   }
 
+  updateLeadTemplate(
+    leadKey: string,
+    payload: { email?: string; email_subject: string; email_body: string },
+  ): Observable<Lead> {
+    const safeKey = encodeURIComponent(leadKey);
+    return this.http.patch<Lead>(`/api/leads/${safeKey}/template`, payload);
+  }
+
   runUnifiedSearch(): Observable<UnifiedSearchResponse> {
     return this.http.get<UnifiedSearchResponse>('/api/search');
   }

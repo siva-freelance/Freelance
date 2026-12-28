@@ -16,7 +16,7 @@ from typing import Any, Callable
 from pymongo.errors import PyMongoError
 
 from app.config.settings import Settings
-from app.models.dtos import LeadCreateDTO, LeadStatusUpdateDTO
+from app.models.dtos import LeadCreateDTO, LeadStatusUpdateDTO, LeadTemplateUpdateDTO
 from app.models.repositories import LeadRepository, SentMailRepository
 from app.services.correlation import log_event
 
@@ -225,6 +225,38 @@ class OutreachService:
             fields["reply_notes"] = payload.reply_notes
         if payload.next_step is not None:
             fields["next_step"] = payload.next_step
+        updated = self._leads.update_fields(lead_key, fields)
+        if updated is None:
+            raise LookupError(f"Lead '{lead_key}' not found.")
+        return updated
+
+    def update_lead_template(self, lead_key: str, payload: LeadTemplateUpdateDTO) -> dict[str, Any]:
+        """Edit and persist a lead's email template (and optional recipient email) directly in MongoDB."""
+        existing = self._leads.get_by_key(lead_key)
+        if existing is None:
+            raise LookupError(f"Lead '{lead_key}' not found.")
+        if existing.get("status") == "Sending":
+            raise ValueError("Cannot edit mail template while lead email is actively Sending.")
+
+        fields: dict[str, Any] = {
+            "email_subject": payload.email_subject,
+            "email_body": payload.email_body,
+            "message_ready": "Y",
+            "template_edited_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        }
+        if payload.email is not None:
+            clean_email = payload.email.strip().lower()
+            if clean_email:
+                ok, reason = validate_recipient(clean_email)
+                if not ok:
+                    raise ValueError(reason)
+                fields["email"] = clean_email
+                fields["email_status"] = "Edited in UI"
+                fields["channel"] = "Email"
+            else:
+                fields["email"] = ""
+                fields["email_status"] = "No Email Set"
+
         updated = self._leads.update_fields(lead_key, fields)
         if updated is None:
             raise LookupError(f"Lead '{lead_key}' not found.")
