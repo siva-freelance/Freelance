@@ -15,7 +15,11 @@ import sys
 
 
 DEFAULT_DB = Path.home() / ".gmail_outreach.sqlite3"
-ENV_FILE = Path(__file__).with_name(".env")
+ENV_FILE = (
+    Path(__file__).with_name(".env")
+    if Path(__file__).with_name(".env").exists()
+    else Path(__file__).resolve().parent.parent / ".env"
+)
 
 
 def load_env_file():
@@ -132,7 +136,10 @@ def check_replies(db):
                 continue
 
             reply = BytesParser(policy=policy.default).parsebytes(raw_headers)
-            reply_date = parsedate_to_datetime(str(reply.get("Date", "")))
+            try:
+                reply_date = parsedate_to_datetime(str(reply.get("Date", "")))
+            except (TypeError, ValueError):
+                continue
             if reply_date is None:
                 continue
             if reply_date.tzinfo is None:

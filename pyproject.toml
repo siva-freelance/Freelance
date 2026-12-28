@@ -1,0 +1,50 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "freelance-outreach-mvc"
+version = "0.1.0"
+description = "FastAPI MVC platform for PeoplePerHour lead discovery, MongoDB outreach tracking, and Gmail SMTP/IMAP workflows."
+readme = "docs/ARCHITECTURE.md"
+requires-python = ">=3.11"
+dependencies = [
+    "fastapi>=0.115.0",
+    "uvicorn>=0.32.0",
+    "jinja2>=3.1.4",
+    "pymongo>=4.10.0",
+    "dnspython>=2.7.0",
+    "pydantic>=2.10.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0.0",
+    "httpx>=0.27.0",
+]
+
+[tool.setuptools.packages.find]
+include = ["app*"]
+
+[tool.pytest.ini_options]
+testpaths = ["test"]
+pythonpath = ["."]
+
+[tool.freelance_app]
+title = "Freelance Outreach & Lead Engine"
+mongo_db_name = "freelance_outreach"
+mongo_server_selection_timeout_ms = 10000
+mongo_socket_timeout_ms = 15000
+pph_source_url = "https://www.peopleperhour.com/freelance-jobs/technology-programming"
+twine_source_url = "https://www.twine.net/jobs"
+pph_http_timeout_seconds = 20
+pph_max_attempts = 3
+pph_default_days = 30
+pph_countries = ["United Kingdom", "United States"]
+smtp_host = "smtp.gmail.com"
+smtp_port = 465
+imap_host = "imap.gmail.com"
+imap_port = 993
+network_timeout_seconds = 30
+default_signature = "Siva"
+smtp_send_delay_seconds = 3
