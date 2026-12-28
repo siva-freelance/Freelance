@@ -1,5 +1,6 @@
 """MongoDB connection manager with thread-safe initialization, explicit timeouts, and index setup."""
 
+import re
 import threading
 from typing import Any
 import certifi
@@ -8,6 +9,12 @@ from pymongo.database import Database
 from pymongo.errors import PyMongoError
 
 from app.config.settings import Settings
+
+
+def scrub_mongo_error(exc: BaseException) -> str:
+    """Return a bounded diagnostic reason for server logs with any MongoDB URI userinfo stripped."""
+    cleaned = re.sub(r"(mongodb(?:\+srv)?://)([^/@\s]+@)", r"\1***:***@", str(exc))
+    return cleaned.replace("\r", " ").replace("\n", " ").strip()[:300]
 
 
 class DatabaseUnavailableError(PyMongoError):

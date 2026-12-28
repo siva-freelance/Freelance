@@ -13,7 +13,7 @@ from pymongo.errors import PyMongoError
 from app.config.settings import Settings, get_settings
 from app.controllers.api_controller import router as api_router
 from app.controllers.web_controller import router as web_router
-from app.models.database import MongoManager
+from app.models.database import MongoManager, scrub_mongo_error
 from app.search_worker import execute_unified_search
 from app.services.correlation import log_event, reset_request_id, set_request_id
 from app.services.scheduler_service import BackgroundSearchScheduler
@@ -52,7 +52,13 @@ def create_app(
             mongo.ensure_indexes()
         except (PyMongoError, ValueError) as exc:
             # Degrade gracefully on boot if Atlas is temporarily unreachable; /health reports status
-            log_event(logger, "mongo_startup_warning", level=logging.WARNING, error=type(exc).__name__)
+            log_event(
+                logger,
+                "mongo_startup_warning",
+                level=logging.WARNING,
+                error=type(exc).__name__,
+                reason=scrub_mongo_error(exc),
+            )
         if cfg.enable_background_search:
             scheduler.start()
         try:
@@ -96,7 +102,13 @@ def create_app(
 
     @app.exception_handler(PyMongoError)
     async def mongo_exception_handler(_request: Request, exc: PyMongoError):
-        log_event(logger, "mongo_error", level=logging.ERROR, error=type(exc).__name__)
+        log_event(
+            logger,
+            "mongo_error",
+            level=logging.ERROR,
+            error=type(exc).__name__,
+            reason=scrub_mongo_error(exc),
+        )
         return JSONResponse(
             status_code=503,
             content={"detail": "MongoDB is currently unavailable.", "error": type(exc).__name__},

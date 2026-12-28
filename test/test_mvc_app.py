@@ -517,6 +517,11 @@ def test_mongo_manager_passes_certifi_tls_for_srv_uri(monkeypatch):
 
     assert captured[0][1].get("tlsCAFile") == certifi.where()
     assert "tlsCAFile" not in captured[1][1]
+    scrubbed = db_mod.scrub_mongo_error(
+        DatabaseUnavailableError("mongodb+srv://user_x:SUPER_SECRET_PW@cluster0.test.net timed out")
+    )
+    assert "SUPER_SECRET_PW" not in scrubbed
+    assert "timed out" in scrubbed
 
 
 def test_validate_recipient_null_safe_serializers_and_xss_guardrails():
