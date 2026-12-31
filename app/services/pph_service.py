@@ -19,6 +19,7 @@ from pydantic import ValidationError
 
 from app.config.settings import Settings
 from app.models.dtos import (
+    JobProposalUpdateDTO,
     ManualProjectsImportRequestDTO,
     ManualProjectsImportResponseDTO,
     ProjectListingDTO,
@@ -929,3 +930,12 @@ class PphService:
     ) -> list[dict[str, Any]]:
         norm_country = normalize_country_value(country) if country else None
         return self._repo.list_proposals(tier=tier, source=source, country=norm_country, limit=limit)
+
+    def update_proposal(self, project_url: str, payload: JobProposalUpdateDTO) -> dict[str, Any]:
+        fields: dict[str, Any] = {"status": payload.status}
+        if payload.proposal_body is not None:
+            fields["proposal_body"] = payload.proposal_body
+        updated = self._repo.update_proposal(project_url, fields)
+        if updated is None:
+            raise LookupError(f"Job proposal '{project_url}' was not found.")
+        return updated

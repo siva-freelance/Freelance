@@ -136,6 +136,12 @@ class Settings:
     producthunt_token: str = field(default="", repr=False)
     twilio_phone_number: str = ""
     leadgen_forward_to_phone: str = ""
+    twilio_account_sid: str = ""
+    twilio_auth_token: str = field(default="", repr=False)
+    twilio_sms_from: str = ""
+    twilio_whatsapp_from: str = ""
+    twilio_whatsapp_content_sid: str = ""
+    outreach_send_api_key: str = field(default="", repr=False)
     external_user_agent: str = "FreelanceOutreachMVC/0.1 (personal research tool)"
     search_cities: tuple[str, ...] = ("Chennai", "Bengaluru")
     search_business_types: tuple[str, ...] = ("clinics", "cafes")
@@ -237,6 +243,12 @@ def get_settings(
         producthunt_token=os.environ.get("PRODUCTHUNT_TOKEN", "").strip(),
         twilio_phone_number=os.environ.get("TWILIO_PHONE_NUMBER", "").strip(),
         leadgen_forward_to_phone=os.environ.get("LEADGEN_FORWARD_TO_PHONE", "").strip(),
+        twilio_account_sid=os.environ.get("TWILIO_ACCOUNT_SID", "").strip(),
+        twilio_auth_token=os.environ.get("TWILIO_AUTH_TOKEN", "").strip(),
+        twilio_sms_from=os.environ.get("TWILIO_SMS_FROM", "").strip(),
+        twilio_whatsapp_from=os.environ.get("TWILIO_WHATSAPP_FROM", "").strip(),
+        twilio_whatsapp_content_sid=os.environ.get("TWILIO_WHATSAPP_CONTENT_SID", "").strip(),
+        outreach_send_api_key=os.environ.get("OUTREACH_SEND_API_KEY", "").strip(),
         external_user_agent=str(cfg.get("external_user_agent", "FreelanceOutreachMVC/0.1 (personal research tool)")),
         search_cities=tuple(cfg.get("search_cities", ["Chennai", "Bengaluru"])),
         search_business_types=tuple(cfg.get("search_business_types", ["clinics", "cafes"])),

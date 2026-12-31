@@ -314,13 +314,28 @@ describe('App', () => {
       'Quick booking preview for Marina',
     );
 
+    // Editing again without changing email omits unchanged email field cleanly & surfaces 400 modalError inside modal
+    comp['modalSubject'].set('Bad save check');
+    comp['saveLeadTemplate'](updatedMarina);
+    const errPatch = httpMock.expectOne('/api/leads/agent_chennai_clinics%3Amarina/template');
+    expect(errPatch.request.body).toEqual({
+      email_subject: 'Bad save check',
+      email_body: 'Hi Marina team, here is a clean mobile preview.',
+    });
+    errPatch.flush({ detail: 'compliance-only address' }, { status: 400, statusText: 'Bad Request' });
+    fixture.detectChanges();
+    expect(comp['modalError']()).toContain('compliance-only address');
+
     // Editing again & clicking Send chains PATCH /template first, then POST /api/search/send
     comp['modalSubject'].set('Final subject line');
     comp['sendSingleLeadFromModal'](comp['selectedLeadModal']());
 
     const preSendPatch = httpMock.expectOne('/api/leads/agent_chennai_clinics%3Amarina/template');
     expect(preSendPatch.request.method).toBe('PATCH');
-    expect(preSendPatch.request.body.email_subject).toBe('Final subject line');
+    expect(preSendPatch.request.body).toEqual({
+      email_subject: 'Final subject line',
+      email_body: 'Hi Marina team, here is a clean mobile preview.',
+    });
     preSendPatch.flush({ ...updatedMarina, email_subject: 'Final subject line' });
 
     const sendReq = httpMock.expectOne('/api/search/send');

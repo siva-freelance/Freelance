@@ -1,4 +1,4 @@
-import { HttpClient, HttpParams } from '@angular/common/http';
+import { HttpClient, HttpHeaders, HttpParams } from '@angular/common/http';
 import { inject, Injectable } from '@angular/core';
 import { Observable } from 'rxjs';
 import {
@@ -10,6 +10,7 @@ import {
   LeadGenStage,
   LeadStatus,
   LocalLeadGenSite,
+  PhoneOutreachResponse,
   SendBatchResponse,
   SentMailResponse,
   UnifiedSearchResponse,
@@ -79,6 +80,19 @@ export class OutreachApiService {
     return this.http.post<SendBatchResponse>('/api/outreach/send', payload);
   }
 
+  sendApprovedPhoneOutreach(
+    payload: {
+      lead_key: string;
+      message: string;
+      approved: true;
+      recipient_opted_in: true;
+    },
+    outreachKey: string,
+  ): Observable<PhoneOutreachResponse> {
+    const headers = new HttpHeaders().set('X-Outreach-Key', outreachKey);
+    return this.http.post<PhoneOutreachResponse>('/api/outreach/send-phone-approved', payload, { headers });
+  }
+
   checkReplies(): Observable<Record<string, unknown>> {
     return this.http.post<Record<string, unknown>>('/api/outreach/check-replies', {});
   }
@@ -96,6 +110,13 @@ export class OutreachApiService {
   getProposals(limit = 100): Observable<JobProposal[]> {
     const params = new HttpParams().set('limit', String(limit));
     return this.http.get<JobProposal[]>('/api/jobs/proposals', { params });
+  }
+
+  updateProposal(projectUrl: string, payload: { status: string; proposal_body?: string }): Observable<JobProposal> {
+    return this.http.patch<JobProposal>(
+      `/api/jobs/proposals/${encodeURIComponent(projectUrl)}`,
+      payload,
+    );
   }
 
   importManualJobs(payload: {
@@ -122,12 +143,12 @@ export class OutreachApiService {
     return this.http.get<IdeaDossier[]>('/api/getIdea');
   }
 
-  createIdea(payload: {
+  createIdea(payload: Partial<{
     problem: string;
     category: string;
     skills: string[];
     target_mrr_usd: number;
-  }): Observable<IdeaDossier> {
+  }> = {}): Observable<IdeaDossier> {
     return this.http.post<IdeaDossier>('/api/getIdea', payload);
   }
 

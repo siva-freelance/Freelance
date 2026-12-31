@@ -1,12 +1,13 @@
 """REST API controller exposing streamlined search, outreach, idea, and local lead-gen endpoints."""
 
 from contextlib import nullcontext
+import hmac
 import http.client
 import imaplib
 import smtplib
 from urllib.error import HTTPError, URLError
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Query, Request
+from fastapi import APIRouter, Body, Depends, Header, HTTPException, Query, Request
 
 from app.config.settings import Settings
 from app.controllers.deps import (
@@ -31,6 +32,7 @@ from app.models.dtos import (
     IdeaResponseDTO,
     IdeaStatusUpdateDTO,
     JobProposalDTO,
+    JobProposalUpdateDTO,
     LeadCreateDTO,
     LeadResponseDTO,
     LeadStatusUpdateDTO,
@@ -40,6 +42,8 @@ from app.models.dtos import (
     LocalLeadGenUpdateDTO,
     ManualProjectsImportRequestDTO,
     ManualProjectsImportResponseDTO,
+    PhoneOutreachRequestDTO,
+    PhoneOutreachResponseDTO,
     PlaybookDTO,
     ReplyCheckResponseDTO,
     SearchSendRequestDTO,
@@ -54,7 +58,7 @@ from app.services.business_search_service import BusinessSearchService
 from app.services.idea_service import IdeaService
 from app.services.local_leadgen_service import LocalLeadGenService
 from app.services.md_sync_service import MdSyncService
-from app.services.outreach_service import OutreachService
+from app.services.outreach_service import OutreachService, PhoneOutreachSendError
 from app.services.pph_service import PphService
 from app.views.serializers import (
     serialize_idea,
@@ -283,6 +287,20 @@ def list_job_proposals(
     return [serialize_proposal(p) for p in service.list_proposals(tier=tier, source=source, country=country, limit=limit)]
 
 
+@router.patch("/api/jobs/proposals/{project_url:path}", response_model=JobProposalDTO, tags=["Job Discovery"])
+def update_job_proposal(
+    project_url: str,
+    payload: JobProposalUpdateDTO,
+    service: PphService = Depends(get_pph_service),
+) -> dict:
+    """Save application code edits and update a freelance job proposal workflow status."""
+    try:
+        updated = service.update_proposal(project_url, payload)
+        return serialize_proposal(updated)
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+
+
 @router.post("/api/outreach/send", response_model=SendBatchResponseDTO, tags=["Outreach"])
 def send_outreach_batch(
     payload: SendBatchRequestDTO,
@@ -319,6 +337,44 @@ def send_approved_outreach(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except (smtplib.SMTPException, OSError) as exc:
+        raise HTTPException(status_code=502, detail=str(exc)) from exc
+
+
+def require_phone_outreach_key(
+    x_outreach_key: str = Header(default="", alias="X-Outreach-Key"),
+    settings: Settings = Depends(get_settings_dep),
+) -> None:
+    """Keep the billable phone-send route inaccessible without its configured secret."""
+    expected_key = settings.outreach_send_api_key
+    if not expected_key:
+        raise HTTPException(status_code=503, detail="Phone outreach is unavailable until OUTREACH_SEND_API_KEY is configured.")
+    if not hmac.compare_digest(x_outreach_key, expected_key):
+        raise HTTPException(status_code=401, detail="Invalid outreach approval key.")
+
+
+@router.post(
+    "/api/outreach/send-phone-approved",
+    response_model=PhoneOutreachResponseDTO,
+    tags=["Outreach"],
+    dependencies=[Depends(require_phone_outreach_key)],
+)
+def send_approved_phone_outreach(
+    payload: PhoneOutreachRequestDTO,
+    service: OutreachService = Depends(get_outreach_service),
+) -> dict:
+    """Send one consent-confirmed lead message by SMS + WhatsApp after explicit approval."""
+    try:
+        return service.send_approved_phone_outreach(
+            lead_key=payload.lead_key,
+            message=payload.message,
+            approved=payload.approved,
+            recipient_opted_in=payload.recipient_opted_in,
+        )
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except PhoneOutreachSendError as exc:
         raise HTTPException(status_code=502, detail=str(exc)) from exc
 
 

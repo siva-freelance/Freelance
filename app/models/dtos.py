@@ -185,6 +185,7 @@ class LeadResponseDTO(StrictDTO):
     day7_followup: str = ""
     reply_notes: str = ""
     next_step: str = ""
+    phone_outreach_status: str = ""
 
 
 class ProjectListingDTO(StrictDTO):
@@ -323,6 +324,15 @@ class JobProposalDTO(StrictDTO):
     status: str
 
 
+class JobProposalUpdateDTO(StrictDTO):
+    """Update the application workflow or editable proposal code."""
+
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    status: Literal["draft", "ready", "applied", "rejected", "skipped"] = "draft"
+    proposal_body: Optional[str] = Field(default=None, max_length=10000)
+
+
 class SourceCatalogItemDTO(StrictDTO):
     """Platform catalog entry describing discovery mode and URL across SOURCE_CATALOG."""
 
@@ -384,7 +394,7 @@ class IdeaCreateDTO(StrictDTO):
 
     model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
 
-    problem: str = Field(..., min_length=5, max_length=500, description="Step 1: Problem you can't stop thinking about.")
+    problem: str = Field(default="", max_length=500, description="Optional problem; getIdea generates an idea when blank.")
     category: str = Field(default="SaaS", max_length=80)
     target_audience: str = Field(default="", max_length=200)
     skills: list[str] = Field(default_factory=list, max_length=20)
@@ -546,6 +556,28 @@ class SendApprovedRequestDTO(StrictDTO):
     lead_key: str = Field(..., min_length=1)
     approved: Literal[True]
     signature: Optional[str] = None
+
+
+class PhoneOutreachRequestDTO(StrictDTO):
+    """Explicit approval and consent confirmation for one SMS + WhatsApp lead message."""
+
+    model_config = ConfigDict(str_strip_whitespace=True, extra="forbid")
+
+    lead_key: str = Field(..., min_length=1, max_length=200)
+    message: str = Field(..., min_length=1, max_length=1600)
+    approved: Literal[True]
+    recipient_opted_in: Literal[True]
+
+
+class PhoneOutreachResponseDTO(StrictDTO):
+    """Result of one approved phone outreach attempt."""
+
+    lead_key: str
+    business: str
+    phone_number: str
+    status: Literal["sent"]
+    channels_sent: list[Literal["sms", "whatsapp"]]
+    provider_message_ids: dict[str, str]
 
 
 class SendBatchItemDTO(StrictDTO):

@@ -54,6 +54,8 @@ def serialize_lead(doc: dict[str, Any], signature: str = "Siva") -> dict[str, An
     """Validate and normalize a MongoDB lead document through LeadResponseDTO."""
     raw_link = _clean_str(doc, "website_or_link")
     safe_link = raw_link.strip() if is_safe_http_url(raw_link) else ""
+    phone_outreach = doc.get("phone_outreach")
+    phone_outreach_status = phone_outreach.get("status", "") if isinstance(phone_outreach, dict) else ""
     dto = LeadResponseDTO(
         lead_key=_clean_str(doc, "lead_key"),
         batch=_clean_str(doc, "batch"),
@@ -78,6 +80,7 @@ def serialize_lead(doc: dict[str, Any], signature: str = "Siva") -> dict[str, An
         day7_followup=_clean_str(doc, "day7_followup"),
         reply_notes=_clean_str(doc, "reply_notes"),
         next_step=_clean_str(doc, "next_step"),
+        phone_outreach_status=str(phone_outreach_status or ""),
     )
     return dto.model_dump()
 

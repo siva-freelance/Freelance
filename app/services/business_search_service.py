@@ -24,6 +24,13 @@ from app.services.pph_service import FULL_TIME_TERMS, check_listing_eligibility,
 logger = logging.getLogger("freelance_mvc")
 
 OSM_CATEGORY_TAGS: dict[str, list[tuple[str, str]]] = {
+    "shops": [("shop", "*")],
+    "shop": [("shop", "*")],
+    "retail": [("shop", "*")],
+    "boutique": [("shop", "clothes"), ("shop", "boutique")],
+    "electronics": [("shop", "electronics"), ("shop", "mobile_phone")],
+    "pharmacy": [("amenity", "pharmacy"), ("shop", "chemist")],
+    "bakery": [("shop", "bakery")],
     "cafe": [("amenity", "cafe"), ("shop", "bakery")],
     "cafes": [("amenity", "cafe"), ("shop", "bakery")],
     "coffee": [("amenity", "cafe")],
@@ -45,6 +52,11 @@ OSM_CATEGORY_TAGS: dict[str, list[tuple[str, str]]] = {
 }
 
 GEOAPIFY_CATEGORIES: dict[str, str] = {
+    "shops": "commercial",
+    "shop": "commercial",
+    "retail": "commercial",
+    "boutique": "commercial.clothing",
+    "salon": "service.beauty",
     "cafe": "catering.cafe",
     "cafes": "catering.cafe",
     "clinic": "healthcare.clinic_or_praxis",
@@ -136,6 +148,112 @@ def _find_contact_subpage_url(base_url: str, html_body: str) -> str:
             if _origin_tuple(resolved) == base_origin:
                 return resolved
     return ""
+
+
+def _merge_contact_strings(*values: str) -> str:
+    """Combine phone/WhatsApp/social snippets preserving order without duplicates."""
+    seen: set[str] = set()
+    parts: list[str] = []
+    for raw in values:
+        for token in str(raw or "").split("|"):
+            cleaned = token.strip()
+            if not cleaned:
+                continue
+            key = cleaned.lower()
+            if key not in seen:
+                seen.add(key)
+                parts.append(cleaned)
+    return " | ".join(parts[:5])
+
+
+def _format_osm_contacts(tags: dict[str, Any]) -> str:
+    """Collect phone, mobile, WhatsApp, Instagram, and Facebook handles from OSM tags."""
+    items: list[str] = []
+    phone_val = str(
+        tags.get("phone")
+        or tags.get("contact:phone")
+        or tags.get("contact:mobile")
+        or tags.get("mobile")
+        or tags.get("phone:mobile")
+        or ""
+    ).strip()
+    if phone_val:
+        items.append(phone_val)
+    wa_val = str(tags.get("contact:whatsapp") or tags.get("whatsapp") or "").strip()
+    if wa_val:
+        items.append(wa_val if "wa.me" in wa_val.lower() else f"WhatsApp: {wa_val}")
+    ig_val = str(tags.get("contact:instagram") or tags.get("instagram") or "").strip()
+    if ig_val:
+        items.append(ig_val if "instagram.com" in ig_val.lower() else f"IG: {ig_val}")
+    fb_val = str(tags.get("contact:facebook") or tags.get("facebook") or "").strip()
+    if fb_val:
+        items.append(fb_val if "facebook.com" in fb_val.lower() else f"FB: {fb_val}")
+    return _merge_contact_strings(*items)
+
+
+def _extract_fallback_contacts(raw_text: str, base_url: str = "") -> str:
+    """Extract tel:, WhatsApp, Instagram, Facebook, or /contact links when email is missing."""
+    clean_html = re.sub(r"<(script|style)\b[^>]*>[\s\S]*?</\1>", " ", raw_text, flags=re.IGNORECASE)
+    found: list[str] = []
+
+    for tel_raw in re.findall(r'href=["\']tel:([^"\']+)["\']', clean_html, re.IGNORECASE):
+        tel_clean = re.sub(r"\s+", " ", tel_raw.split("?", 1)[0]).strip()
+        if len(re.sub(r"\D", "", tel_clean)) >= 7:
+            found.append(tel_clean)
+            break
+
+    for wa_url in re.findall(r'https?://(?:wa\.me|api\.whatsapp\.com)/[^\s"\'<>]+', clean_html, re.IGNORECASE):
+        if is_safe_http_url(wa_url):
+            found.append(wa_url.rstrip('.,;)'))
+            break
+
+    for social_url in re.findall(
+        r'href=["\'](https?://(?:www\.)?(?:instagram\.com|facebook\.com|fb\.com)/[^"\']+)["\']',
+        clean_html,
+        re.IGNORECASE,
+    ):
+        low = social_url.lower()
+        if any(bad in low for bad in ("sharer", "share.php", "/tr?", "/plugins/", "/intent/", "dialog/share")):
+            continue
+        if is_safe_http_url(social_url):
+            found.append(social_url)
+            if len(found) >= 4:
+                break
+
+    if not found and base_url:
+        contact_url = _find_contact_subpage_url(base_url, clean_html)
+        if contact_url:
+            found.append(f"Contact: {contact_url}")
+
+    return _merge_contact_strings(*found)
+
+
+def _classify_non_email_channel(phone_or_social: str) -> tuple[str, str, str]:
+    """Derive outreach channel label, status, and next_step when no public email was captured."""
+    low = (phone_or_social or "").lower()
+    if "whatsapp" in low or "wa.me" in low:
+        return (
+            "Phone / WhatsApp",
+            "No Public Email — Phone / Contact Found",
+            "Message via WhatsApp / phone number and share mockup",
+        )
+    if re.search(r"\d{7,}", phone_or_social or ""):
+        return (
+            "Phone / Call",
+            "No Public Email — Phone / Contact Found",
+            "Call business number or ask for email to send draft",
+        )
+    if phone_or_social.strip():
+        return (
+            "Social DM / Contact",
+            "No Public Email — Phone / Contact Found",
+            "Reach out via Instagram/Facebook/contact page and send draft",
+        )
+    return (
+        "Website / Map Link",
+        "No Public Email Found",
+        "Verify contact channel and prepare mockup",
+    )
 
 
 def _merge_preserved_lead_fields(new_doc: dict[str, Any], prev: dict[str, Any] | None) -> dict[str, Any]:
@@ -319,6 +437,10 @@ class BusinessSearchService:
                     contact = props.get("contact") or {}
                     raw_email = str(contact.get("email") or "").strip().lower()
                     valid_email = raw_email if validate_recipient(raw_email)[0] else ""
+                    fallback_contact = _merge_contact_strings(
+                        str(contact.get("phone") or ""),
+                        str(contact.get("mobile") or ""),
+                    )
                     out.append({
                         "rank": idx,
                         "name": name,
@@ -327,7 +449,7 @@ class BusinessSearchService:
                         "resolved_location": str(props.get("formatted") or resolved_label),
                         "website_url": safe_web,
                         "website_or_link": safe_web or f"https://www.openstreetmap.org/?mlat={lat}&mlon={lon}#map=16/{lat}/{lon}",
-                        "phone": str(contact.get("phone") or ""),
+                        "phone": fallback_contact,
                         "email": valid_email,
                         "source": "Geoapify Places (OSM)",
                     })
@@ -336,7 +458,11 @@ class BusinessSearchService:
                 warnings.append(f"Geoapify fallback to Overpass ({type(exc).__name__}).")
 
         clauses = "\n".join(
-            f'  nwr["{k}"="{v}"]["name"](around:10000,{lat:.5f},{lon:.5f});'
+            (
+                f'  nwr["{k}"]["name"](around:10000,{lat:.5f},{lon:.5f});'
+                if v == "*"
+                else f'  nwr["{k}"="{v}"]["name"](around:10000,{lat:.5f},{lon:.5f});'
+            )
             for k, v in _osm_tag_clauses(business_type)
         )
         overpass_ql = f"[out:json][timeout:25];\n(\n{clauses}\n);\nout center {min(max(limit * 2, 30), 200)};"
@@ -370,7 +496,7 @@ class BusinessSearchService:
             osm_type = str(el.get("type") or "node")
             osm_id = el.get("id")
             osm_link = f"https://www.openstreetmap.org/{osm_type}/{osm_id}" if osm_id else ""
-            phone = str(tags.get("phone") or tags.get("contact:phone") or "")
+            phone = _format_osm_contacts(tags)
             results.append({
                 "rank": len(results) + 1,
                 "name": name,
@@ -387,13 +513,14 @@ class BusinessSearchService:
                 break
         return results, "osm_overpass", warnings
 
-    def audit_website(
+    def audit_website_details(
         self,
         website_url: str,
         *,
         existing_email: str = "",
-    ) -> tuple[Literal["verified", "unverified", "no_website"], list[str], int, str]:
-        """Inspect reachable website cleanly (SSRF-safe + email extraction); mark failed fetches UNVERIFIED."""
+        existing_contact: str = "",
+    ) -> tuple[Literal["verified", "unverified", "no_website"], list[str], int, str, str]:
+        """Inspect reachable website cleanly (SSRF-safe email + phone/WhatsApp/social fallback extraction)."""
         if not website_url:
             return (
                 "no_website",
@@ -403,6 +530,7 @@ class BusinessSearchService:
                 ],
                 95,
                 existing_email,
+                existing_contact,
             )
         try:
             body = self._request(website_url, min(6, self._settings.network_timeout_seconds), max_attempts=1)
@@ -415,6 +543,7 @@ class BusinessSearchService:
                 ],
                 65,
                 existing_email,
+                existing_contact,
             )
 
         low = body.lower()
@@ -433,16 +562,33 @@ class BusinessSearchService:
                 "Can streamline appointment/lead capture automation",
             ]
         found_email = existing_email or _extract_public_email(body)
+        home_contacts = _extract_fallback_contacts(body, website_url)
+        sub_contacts = ""
         if not found_email:
             contact_url = _find_contact_subpage_url(website_url, body)
             if contact_url:
                 try:
                     sub_body = self._request(contact_url, min(5, self._settings.network_timeout_seconds), max_attempts=1)
                     found_email = _extract_public_email(sub_body)
+                    sub_contacts = _extract_fallback_contacts(sub_body, contact_url)
                 except (HTTPError, URLError, http.client.HTTPException, TimeoutError, OSError, ValueError, RuntimeError):
-                    pass
+                    sub_contacts = f"Contact: {contact_url}"
+        resolved_contacts = _merge_contact_strings(existing_contact, home_contacts, sub_contacts)
         ease_score = 72 + min(len(problems) * 6, 20)
-        return "verified", problems[:2], ease_score, found_email
+        return "verified", problems[:2], ease_score, found_email, resolved_contacts
+
+    def audit_website(
+        self,
+        website_url: str,
+        *,
+        existing_email: str = "",
+    ) -> tuple[Literal["verified", "unverified", "no_website"], list[str], int, str]:
+        """Inspect reachable website cleanly (SSRF-safe + email extraction); mark failed fetches UNVERIFIED."""
+        v_status, problems, ease, email, _contacts = self.audit_website_details(
+            website_url,
+            existing_email=existing_email,
+        )
+        return v_status, problems, ease, email
 
     @staticmethod
     def draft_writer_message(
@@ -637,7 +783,7 @@ class BusinessSearchService:
         existing_keys = {str(b["existing_lead_key"]) for b in subset if b.get("existing_lead_key")}
 
         # Audit discovered websites concurrently via bounded thread pool
-        audit_results: dict[int, tuple[Literal["verified", "unverified", "no_website"], list[str], int, str]] = {}
+        audit_results: dict[int, tuple[Literal["verified", "unverified", "no_website"], list[str], int, str, str]] = {}
         if source_mode == "db_only":
             for i, b in enumerate(subset):
                 audit_results[i] = (
@@ -645,15 +791,17 @@ class BusinessSearchService:
                     ["Not live-checked in db_only mode — UNVERIFIED"] if b.get("website_url") else ["No website listed"],
                     75 if b.get("website_url") else 95,
                     str(b.get("email") or ""),
+                    str(b.get("phone") or ""),
                 )
         else:
             with ThreadPoolExecutor(max_workers=5) as pool:
                 futs = {
                     pool.submit(
                         contextvars.copy_context().run,
-                        self.audit_website,
+                        self.audit_website_details,
                         b.get("website_url", ""),
                         existing_email=str(b.get("email") or ""),
+                        existing_contact=str(b.get("phone") or ""),
                     ): i
                     for i, b in enumerate(subset)
                 }
@@ -664,7 +812,7 @@ class BusinessSearchService:
         audited: list[dict[str, Any]] = []
         batch_slug = f"agent_{_slugify(city)}_{_slugify(business_type)}"
         for i, biz in enumerate(subset):
-            v_status, problems, ease, resolved_email = audit_results[i]
+            v_status, problems, ease, resolved_email, resolved_contacts = audit_results[i]
             lead_key = str(
                 biz.get("existing_lead_key")
                 or f"{batch_slug}:{_slugify(biz['name'])[:40]}"
@@ -676,7 +824,7 @@ class BusinessSearchService:
                 "category": biz.get("category") or business_type,
                 "city": city,
                 "website_or_link": biz.get("website_or_link") or "",
-                "phone_or_social": biz.get("phone") or "",
+                "phone_or_social": resolved_contacts or (biz.get("phone") or ""),
                 "email": resolved_email,
                 "source": biz["source"],
                 "verification_status": v_status,
@@ -746,7 +894,14 @@ class BusinessSearchService:
 
             if item["lead_key"] not in existing_keys:
                 prev = stored_by_key.get(item["lead_key"])
-                email_status = "Email Found (Website/OSM)" if item["email"] else "No Public Email Found"
+                if item["email"]:
+                    channel_label = "Email"
+                    email_status = "Email Found (Website/OSM)"
+                    eff_next_step = next_step
+                else:
+                    channel_label, email_status, eff_next_step = _classify_non_email_channel(
+                        item["phone_or_social"]
+                    )
                 docs_to_persist.append(_merge_preserved_lead_fields({
                     "lead_key": item["lead_key"],
                     "batch": batch_slug,
@@ -755,7 +910,7 @@ class BusinessSearchService:
                     "name": item["name"],
                     "location": city,
                     "category": item["category"],
-                    "channel": "Email" if item["email"] else "Phone / Website",
+                    "channel": channel_label,
                     "email": item["email"],
                     "email_status": email_status,
                     "phone_or_social": item["phone_or_social"],
@@ -766,7 +921,7 @@ class BusinessSearchService:
                     "email_body": body,
                     "offer_anchor": offer,
                     "status": "Not Sent",
-                    "next_step": next_step,
+                    "next_step": eff_next_step,
                     "raw_source": f"GET /api/search ({item['source']})",
                     "imported_at": now_iso,
                 }, prev))

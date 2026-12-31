@@ -539,6 +539,26 @@
           @if (p.proposal_body) {
             <pre>{{ p.proposal_body }}</pre>
           }
+          <div class="actions" style="margin-top: 8px;">
+            @if (p.proposal_body) {
+              <button class="sm primary" [disabled]="actionBusy()" (click)="copyProposalCode(p)">Copy Application Code</button>
+            }
+            @if (api.isSafeHttpUrl(p.project_url)) {
+              <a class="pill pill-accent" [href]="p.project_url" target="_blank" rel="noopener noreferrer">Open Job</a>
+            }
+            <select
+              style="width: 150px;"
+              [ngModel]="p.status"
+              (ngModelChange)="markProposalStatus(p, $event)"
+              [disabled]="actionBusy()"
+            >
+              <option value="draft">draft</option>
+              <option value="ready">ready</option>
+              <option value="applied">applied</option>
+              <option value="rejected">rejected</option>
+              <option value="skipped">skipped</option>
+            </select>
+          </div>
         </div>
       }
     </div>
@@ -549,6 +569,9 @@
     <div class="grid-2">
       <div class="card">
         <h3 style="margin-top: 0;">Evaluate Problem (TrustMRR + Flippa + IdeaBrowser)</h3>
+        <div class="sub" style="margin-bottom: 8px;">
+          Leave the fields blank to generate an idea automatically.
+        </div>
         <div class="field">
           <label for="iProb">Step 1: Problem You Keep Noticing</label>
           <textarea
@@ -724,11 +747,13 @@ Direct Answer: {{ site.qa_pages[0].first_line_answer }}
   <div class="modal-backdrop" (click)="closeLeadModal()">
     <div class="modal-card" role="dialog" aria-modal="true" (click)="$event.stopPropagation()">
       <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
-        <strong>{{ modalLead.name }} — Mail Template</strong>
+        <strong>{{ modalLead.name }} — Outreach Message</strong>
         <button class="sm" (click)="closeLeadModal()">Close</button>
       </div>
       <div class="sub" style="margin-bottom: 10px;">
         Key: {{ modalLead.lead_key }} · Status: {{ modalLead.status }} ·
+        Contact: {{ modalLead.phone_or_social || 'None' }} ·
+        Phone outreach: {{ modalLead.phone_outreach_status || 'Not sent' }} ·
         <span [class.pill-warn]="modalWordCount() >= 80">Word count: {{ modalWordCount() }}</span>
       </div>
       <div class="field" style="margin-bottom: 8px;">
@@ -752,7 +777,7 @@ Direct Answer: {{ site.qa_pages[0].first_line_answer }}
         />
       </div>
       <div class="field">
-        <label for="mBody">Email Body Template</label>
+        <label for="mBody">Draft message (email, SMS, WhatsApp)</label>
         <textarea
           id="mBody"
           rows="8"
@@ -761,6 +786,23 @@ Direct Answer: {{ site.qa_pages[0].first_line_answer }}
           (ngModelChange)="modalBody.set($event)"
         ></textarea>
       </div>
+      @if (internationalPhone(modalLead.phone_or_social)) {
+        <div class="field" style="margin-top: 8px;">
+          <label for="outreachKey">Phone outreach approval key</label>
+          <input
+            id="outreachKey"
+            type="password"
+            autocomplete="off"
+            placeholder="Enter the Render OUTREACH_SEND_API_KEY"
+            [ngModel]="phoneOutreachKey()"
+            (ngModelChange)="phoneOutreachKey.set($event)"
+          />
+          <span class="sub">Required for this send only; it is not saved. Recipient must have opted in to SMS and WhatsApp.</span>
+        </div>
+      }
+      @if (modalError()) {
+        <div class="banner-err" style="margin-top: 10px; margin-bottom: 0;">{{ modalError() }}</div>
+      }
       <div class="toolbar" style="margin-top: 12px;">
         <button
           class="primary"
@@ -776,6 +818,15 @@ Direct Answer: {{ site.qa_pages[0].first_line_answer }}
         >
           {{ isModalTemplateDirty(modalLead) ? 'Save & Send Approved Email' : 'Send Approved Email Now' }}
         </button>
+        @if (internationalPhone(modalLead.phone_or_social)) {
+          <button
+            class="warn"
+            [disabled]="actionBusy() || !modalBody().trim() || !phoneOutreachKey().trim() || !!modalLead.phone_outreach_status"
+            (click)="sendPhoneOutreachFromModal(modalLead)"
+          >
+            Approve &amp; Send SMS + WhatsApp
+          </button>
+        }
       </div>
     </div>
   </div>

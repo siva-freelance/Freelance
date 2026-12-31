@@ -1,5 +1,6 @@
 """MongoDB repositories encapsulating all database reads and atomic/idempotent writes."""
 
+from datetime import datetime, timezone
 from typing import Any
 from pymongo import ReturnDocument, UpdateOne
 from pymongo.database import Database
@@ -65,6 +66,18 @@ class LeadRepository:
         return self._col.find_one_and_update(
             {"lead_key": lead_key, "status": "Not Sent"},
             {"$set": updates},
+            projection={"_id": 0},
+            return_document=ReturnDocument.AFTER,
+        )
+
+    def claim_for_phone_outreach(self, lead_key: str, fields: dict[str, Any]) -> dict[str, Any] | None:
+        """Atomically claim one lead's first phone-outreach attempt."""
+        return self._col.find_one_and_update(
+            {
+                "lead_key": lead_key,
+                "phone_outreach.status": {"$exists": False},
+            },
+            {"$set": fields},
             projection={"_id": 0},
             return_document=ReturnDocument.AFTER,
         )
@@ -205,6 +218,15 @@ class PphRepository:
         if country:
             query["country"] = country
         return list(self._proposals.find(query, {"_id": 0}).sort([("score", -1), ("title", 1)]).limit(limit))
+
+    def update_proposal(self, project_url: str, fields: dict[str, Any]) -> dict[str, Any] | None:
+        fields = {**fields, "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds")}
+        return self._proposals.find_one_and_update(
+            {"project_url": project_url},
+            {"$set": fields},
+            projection={"_id": 0},
+            return_document=ReturnDocument.AFTER,
+        )
 
     def count_projects(self) -> int:
         return self._projects.count_documents({})

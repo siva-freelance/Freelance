@@ -25,6 +25,14 @@ FLIPPA_SAAS_MULTIPLE_ARR = (2.0, 3.5)
 class IdeaService:
     """Implements the 5-step problem-first workflow backed by MongoDB `ideas` (zero CSV)."""
 
+    AUTO_IDEAS = [
+        ("Dental clinics lose after-hours patient calls and missed bookings.", "AI Automation", ["FastAPI", "Next.js", "AI Automation"], 2500),
+        ("Small contractors lose leads because estimates are slow and inconsistent.", "SaaS", ["Python", "React", "Automation"], 2000),
+        ("Local clinics waste staff time answering the same FAQs before appointments.", "AI Automation", ["FastAPI", "OpenAI", "Web Engineering"], 2500),
+        ("Independent agencies need one repeatable pipeline for qualified client leads.", "Agency Productized", ["Lead Research", "Gmail", "Automation"], 3000),
+        ("Small ecommerce stores cannot quickly turn low-margin products into useful bundles.", "Micro-Tool", ["Shopify", "Python", "Analytics"], 2000),
+    ]
+
     def __init__(
         self,
         settings: Settings,
@@ -157,6 +165,19 @@ class IdeaService:
 
     def create_or_evaluate(self, payload: IdeaCreateDTO) -> dict[str, Any]:
         """Run steps 1->5 for a startup problem, save in MongoDB `ideas`, and return domain doc."""
+        payload_values = payload.model_dump()
+        if not payload_values["problem"].strip():
+            existing = self._repo.list_all(limit=200)
+            existing_problems = {str(row.get("problem", "")).strip() for row in existing}
+            choice = next(
+                (candidate for candidate in self.AUTO_IDEAS if candidate[0] not in existing_problems),
+                self.AUTO_IDEAS[(len(existing) + datetime.now(timezone.utc).day) % len(self.AUTO_IDEAS)],
+            )
+            payload_values["problem"] = choice[0]
+            payload_values["category"] = choice[1]
+            payload_values["skills"] = choice[2]
+            payload_values["target_mrr_usd"] = choice[3]
+            payload = IdeaCreateDTO(**payload_values)
         now_iso = datetime.now(timezone.utc).isoformat(timespec="seconds")
         idea_key = self._build_idea_key(payload.problem, payload.category)
 

@@ -12,6 +12,7 @@ import {
   Lead,
   LeadStatus,
   LocalLeadGenSite,
+  PhoneOutreachResponse,
   SentMailResponse,
   SourceCatalogStatus,
 } from './models/api.models';
@@ -96,6 +97,8 @@ export class App implements OnInit {
   protected readonly modalEmail = signal('');
   protected readonly modalSubject = signal('');
   protected readonly modalBody = signal('');
+  protected readonly phoneOutreachKey = signal('');
+  protected readonly modalError = signal('');
   protected readonly modalWordCount = computed(() => {
     const txt = this.modalBody().trim();
     return txt ? txt.split(/\s+/).length : 0;
@@ -519,12 +522,21 @@ export class App implements OnInit {
     return cleaned;
   }
 
+  protected internationalPhone(value: string): string {
+    const candidate = value.match(/\+\d[\d\s().-]{6,}\d/);
+    if (!candidate) return '';
+    const digits = candidate[0].replace(/\D/g, '');
+    return digits.length >= 8 && digits.length <= 15 ? `+${digits}` : '';
+  }
+
   openLeadModal(lead: Lead): void {
     this.selectedLeadModal.set(lead);
     this.modalDraftLeadKey.set(lead.lead_key);
     this.modalEmail.set(lead.email || '');
     this.modalSubject.set(lead.email_subject || '');
     this.modalBody.set(this.normalizeDraftBody(lead.email_body || ''));
+    this.phoneOutreachKey.set('');
+    this.modalError.set('');
   }
 
   closeLeadModal(): void {
@@ -533,6 +545,8 @@ export class App implements OnInit {
     this.modalEmail.set('');
     this.modalSubject.set('');
     this.modalBody.set('');
+    this.phoneOutreachKey.set('');
+    this.modalError.set('');
   }
 
   protected isModalTemplateDirty(lead: Lead): boolean {
@@ -546,59 +560,64 @@ export class App implements OnInit {
     );
   }
 
+  private buildTemplatePatchPayload(lead: Lead): { email?: string; email_subject: string; email_body: string } {
+    const payload: { email?: string; email_subject: string; email_body: string } = {
+      email_subject: this.modalSubject().trim(),
+      email_body: this.modalBody().trim(),
+    };
+    const nextEmail = this.modalEmail().trim();
+    if (nextEmail !== (lead.email || '').trim()) {
+      payload.email = nextEmail;
+    }
+    return payload;
+  }
+
   saveLeadTemplate(lead: Lead): void {
     if (this.actionBusy()) return;
-    const emailSubject = this.modalSubject().trim();
-    const emailBody = this.modalBody().trim();
-    if (!emailSubject || !emailBody) {
-      this.showLogError({ error: { detail: 'Email subject and body are both required.' } });
+    const payload = this.buildTemplatePatchPayload(lead);
+    if (!payload.email_subject || !payload.email_body) {
+      const msg = 'Email subject and body are both required.';
+      this.modalError.set(msg);
+      this.showLogError({ error: { detail: msg } });
       return;
     }
+    this.modalError.set('');
     this.actionBusy.set(true);
-    this.api
-      .updateLeadTemplate(lead.lead_key, {
-        email: this.modalEmail().trim(),
-        email_subject: emailSubject,
-        email_body: emailBody,
-      })
-      .subscribe({
-        next: (updated) => {
-          this.leads.update((items) => items.map((l) => (l.lead_key === updated.lead_key ? updated : l)));
-          this.openLeadModal(updated);
-          this.showLog(updated);
-          this.actionBusy.set(false);
-        },
-        error: (err) => {
-          this.showLogError(err);
-          this.actionBusy.set(false);
-        },
-      });
+    this.api.updateLeadTemplate(lead.lead_key, payload).subscribe({
+      next: (updated) => {
+        this.leads.update((items) => items.map((l) => (l.lead_key === updated.lead_key ? updated : l)));
+        this.openLeadModal(updated);
+        this.showLog(updated);
+        this.actionBusy.set(false);
+      },
+      error: (err) => {
+        this.modalError.set(this.formatErrorDetail(err));
+        this.showLogError(err);
+        this.actionBusy.set(false);
+      },
+    });
   }
 
   sendSingleLeadFromModal(lead: Lead): void {
     if (this.actionBusy()) return;
-    const emailSubject = this.modalSubject().trim();
-    const emailBody = this.modalBody().trim();
+    const payload = this.buildTemplatePatchPayload(lead);
     const shouldSaveFirst = this.isModalTemplateDirty(lead);
-    if (shouldSaveFirst && (!emailSubject || !emailBody)) {
-      this.showLogError({ error: { detail: 'Email subject and body are both required before sending.' } });
+    if (shouldSaveFirst && (!payload.email_subject || !payload.email_body)) {
+      const msg = 'Email subject and body are both required before sending.';
+      this.modalError.set(msg);
+      this.showLogError({ error: { detail: msg } });
       return;
     }
+    this.modalError.set('');
     this.actionBusy.set(true);
     const send$ = shouldSaveFirst
-      ? this.api
-          .updateLeadTemplate(lead.lead_key, {
-            email: this.modalEmail().trim(),
-            email_subject: emailSubject,
-            email_body: emailBody,
-          })
-          .pipe(
-            switchMap((updated) => {
-              this.leads.update((items) => items.map((l) => (l.lead_key === updated.lead_key ? updated : l)));
-              this.selectedLeadModal.set(updated);
-              return this.api.sendSearchLeads({ lead_key: updated.lead_key, approved: true });
-            }),
-          )
+      ? this.api.updateLeadTemplate(lead.lead_key, payload).pipe(
+          switchMap((updated) => {
+            this.leads.update((items) => items.map((l) => (l.lead_key === updated.lead_key ? updated : l)));
+            this.selectedLeadModal.set(updated);
+            return this.api.sendSearchLeads({ lead_key: updated.lead_key, approved: true });
+          }),
+        )
       : this.api.sendSearchLeads({ lead_key: lead.lead_key, approved: true });
 
     send$.subscribe({
@@ -609,6 +628,83 @@ export class App implements OnInit {
           this.closeLeadModal();
           this.refreshDashboard();
         }
+      },
+      error: (err) => {
+        this.modalError.set(this.formatErrorDetail(err));
+        this.showLogError(err);
+        this.actionBusy.set(false);
+      },
+    });
+  }
+
+  sendPhoneOutreachFromModal(lead: Lead): void {
+    if (this.actionBusy()) return;
+    const phone = this.internationalPhone(lead.phone_or_social);
+    const message = this.modalBody().trim();
+    const key = this.phoneOutreachKey().trim();
+    if (!phone || !message || !key || lead.phone_outreach_status) {
+      const msg = 'A +country-code phone number, message, and outreach key are required; this lead may already have a phone-send attempt.';
+      this.modalError.set(msg);
+      this.showLogError({ error: { detail: msg } });
+      return;
+    }
+    if (
+      typeof window !== 'undefined' &&
+      !window.confirm(`Send this message to ${phone} by SMS and WhatsApp? Confirm the recipient opted in to both channels.`)
+    ) {
+      return;
+    }
+    this.modalError.set('');
+    this.actionBusy.set(true);
+    this.api
+      .sendApprovedPhoneOutreach(
+        {
+          lead_key: lead.lead_key,
+          message,
+          approved: true,
+          recipient_opted_in: true,
+        },
+        key,
+      )
+      .subscribe({
+        next: (res: PhoneOutreachResponse) => {
+          const updated = { ...lead, phone_outreach_status: res.status };
+          this.leads.update((items) => items.map((item) => (item.lead_key === lead.lead_key ? updated : item)));
+          this.selectedLeadModal.set(updated);
+          this.phoneOutreachKey.set('');
+          this.showLog(res);
+          this.actionBusy.set(false);
+          this.refreshDashboard();
+        },
+        error: (err) => {
+          this.phoneOutreachKey.set('');
+          this.modalError.set(this.formatErrorDetail(err));
+          this.showLogError(err);
+          this.actionBusy.set(false);
+        },
+      });
+  }
+
+  async copyProposalCode(proposal: JobProposal): Promise<void> {
+    if (!proposal.proposal_body) return;
+    try {
+      await navigator.clipboard.writeText(proposal.proposal_body);
+      this.showLog({ copied: true, title: proposal.title });
+    } catch {
+      this.showLogError({ error: { detail: 'Clipboard access is unavailable in this browser.' } });
+    }
+  }
+
+  markProposalStatus(proposal: JobProposal, status: 'draft' | 'ready' | 'applied' | 'rejected' | 'skipped'): void {
+    if (this.actionBusy()) return;
+    this.actionBusy.set(true);
+    this.api.updateProposal(proposal.project_url, { status }).subscribe({
+      next: (updated) => {
+        this.proposals.update((items) => items.map((item) => (
+          item.project_url === updated.project_url ? updated : item
+        )));
+        this.showLog(updated);
+        this.actionBusy.set(false);
       },
       error: (err) => {
         this.showLogError(err);
@@ -652,18 +748,22 @@ export class App implements OnInit {
 
   submitIdea(): void {
     if (this.actionBusy()) return;
+    const problem = this.ideaProblem().trim();
     const skills = this.ideaSkills()
       .split(',')
       .map((s) => s.trim())
       .filter(Boolean);
     this.actionBusy.set(true);
+    const payload = problem
+      ? {
+          problem,
+          category: this.ideaCategory(),
+          skills,
+          target_mrr_usd: Math.max(100, Math.trunc(Number(this.ideaMrr()) || 2000)),
+        }
+      : {};
     this.api
-      .createIdea({
-        problem: this.ideaProblem(),
-        category: this.ideaCategory(),
-        skills,
-        target_mrr_usd: Math.max(100, Math.trunc(Number(this.ideaMrr()) || 2500)),
-      })
+      .createIdea(payload)
       .subscribe({
         next: (idea) => {
           this.ideas.update((cur) => {
@@ -805,12 +905,11 @@ export class App implements OnInit {
     this.consoleOutput.set(typeof data === 'string' ? data : JSON.stringify(data, null, 2));
   }
 
-  protected showLogError(err: unknown): void {
+  private formatErrorDetail(err: unknown): string {
     const e = err as { error?: { detail?: unknown }; message?: string };
     const detail = e?.error?.detail;
-    let formatted: string;
     if (Array.isArray(detail)) {
-      formatted = detail
+      return detail
         .map((item) => {
           if (item && typeof item === 'object') {
             const obj = item as { loc?: unknown[]; msg?: unknown };
@@ -820,13 +919,17 @@ export class App implements OnInit {
           return String(item);
         })
         .join('; ');
-    } else if (detail && typeof detail === 'object') {
-      formatted = JSON.stringify(detail);
-    } else if (detail !== undefined && detail !== null) {
-      formatted = String(detail);
-    } else {
-      formatted = e?.message || 'Request failed';
     }
-    this.consoleOutput.set(`Error: ${formatted}`);
+    if (detail && typeof detail === 'object') {
+      return JSON.stringify(detail);
+    }
+    if (detail !== undefined && detail !== null) {
+      return String(detail);
+    }
+    return e?.message || 'Request failed';
+  }
+
+  protected showLogError(err: unknown): void {
+    this.consoleOutput.set(`Error: ${this.formatErrorDetail(err)}`);
   }
 }

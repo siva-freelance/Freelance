@@ -1,10 +1,12 @@
 """Gmail SMTP sending, IMAP reply-sync, follow-up reminders, and lead lifecycle service."""
 
 from datetime import datetime, timedelta, timezone
+import base64
 from email import policy
 from email.message import EmailMessage
 from email.parser import BytesParser
 from email.utils import make_msgid, parsedate_to_datetime
+import json
 import imaplib
 import logging
 import re
@@ -12,6 +14,9 @@ import smtplib
 import ssl
 import time
 from typing import Any, Callable
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlencode
+from urllib.request import Request, urlopen
 
 from pymongo.errors import PyMongoError
 
@@ -26,6 +31,21 @@ from app.models.repositories import LeadRepository, SentMailRepository
 from app.services.correlation import log_event
 
 logger = logging.getLogger("freelance_mvc")
+
+_E164_CANDIDATE = re.compile(r"(?<!\w)\+\d[\d\s().-]{6,}\d(?!\w)")
+
+
+def _extract_e164_phone(contact: str) -> str:
+    """Return a clearly international phone number; never guess a country code."""
+    for candidate in _E164_CANDIDATE.findall(contact or ""):
+        digits = re.sub(r"\D", "", candidate)
+        if 8 <= len(digits) <= 15:
+            return f"+{digits}"
+    raise ValueError("Lead must contain a phone number in international +country-code format.")
+
+
+class PhoneOutreachSendError(RuntimeError):
+    """Provider failure while dispatching an approved SMS/WhatsApp message."""
 
 
 def validate_recipient(email_addr: str, email_status: str = "") -> tuple[bool, str]:
@@ -94,6 +114,7 @@ class OutreachService:
         smtp_factory: Callable[..., Any] | None = None,
         imap_factory: Callable[..., Any] | None = None,
         sleep_fn: Callable[[float], None] = time.sleep,
+        twilio_sender: Callable[[str, str, str], str] | None = None,
     ) -> None:
         self._settings = settings
         self._leads = lead_repo
@@ -101,6 +122,7 @@ class OutreachService:
         self._smtp_factory = smtp_factory
         self._imap_factory = imap_factory
         self._sleep = sleep_fn
+        self._twilio_sender = twilio_sender
 
     def _require_gmail_creds(self) -> tuple[str, str]:
         if not self._settings.gmail_address or not self._settings.gmail_app_password:
@@ -258,18 +280,20 @@ class OutreachService:
             "message_ready": "Y",
             "template_edited_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
         }
+        existing_email = str(existing.get("email") or "").strip().lower()
         if payload.email is not None:
             clean_email = payload.email.strip().lower()
-            if clean_email:
-                ok, reason = validate_recipient(clean_email)
-                if not ok:
-                    raise ValueError(reason)
-                fields["email"] = clean_email
-                fields["email_status"] = "Edited in UI"
-                fields["channel"] = "Email"
-            else:
-                fields["email"] = ""
-                fields["email_status"] = "No Email Set"
+            if clean_email != existing_email:
+                if clean_email:
+                    ok, reason = validate_recipient(clean_email)
+                    if not ok:
+                        raise ValueError(reason)
+                    fields["email"] = clean_email
+                    fields["email_status"] = "Edited in UI"
+                    fields["channel"] = "Email"
+                else:
+                    fields["email"] = ""
+                    fields["email_status"] = "No Email Set"
 
         updated = self._leads.update_fields(lead_key, fields)
         if updated is None:
@@ -557,6 +581,161 @@ class OutreachService:
                 "reason": "",
                 "message_id": message_id,
             }],
+        }
+
+    def _send_twilio_message(
+        self,
+        to_number: str,
+        from_number: str,
+        message: str,
+        content_sid: str = "",
+    ) -> str:
+        if self._twilio_sender is not None:
+            return self._twilio_sender(to_number, from_number, message)
+
+        account_sid = self._settings.twilio_account_sid
+        auth_token = self._settings.twilio_auth_token
+        credentials = base64.b64encode(f"{account_sid}:{auth_token}".encode("utf-8")).decode("ascii")
+        endpoint = f"https://api.twilio.com/2010-04-01/Accounts/{account_sid}/Messages.json"
+        fields = {"To": to_number, "From": from_number}
+        if content_sid:
+            fields["ContentSid"] = content_sid
+            fields["ContentVariables"] = json.dumps({"1": message})
+        else:
+            fields["Body"] = message
+        request = Request(
+            endpoint,
+            data=urlencode(fields).encode("utf-8"),
+            headers={
+                "Authorization": f"Basic {credentials}",
+                "Content-Type": "application/x-www-form-urlencoded",
+            },
+            method="POST",
+        )
+        with urlopen(request, timeout=self._settings.network_timeout_seconds) as response:
+            payload = json.loads(response.read().decode("utf-8"))
+        message_sid = payload.get("sid")
+        if not isinstance(message_sid, str) or not message_sid:
+            raise RuntimeError("Twilio response did not contain a message ID.")
+        return message_sid
+
+    def send_approved_phone_outreach(
+        self,
+        *,
+        lead_key: str,
+        message: str,
+        approved: bool,
+        recipient_opted_in: bool,
+    ) -> dict[str, Any]:
+        """Send one approved, consent-confirmed message through SMS and WhatsApp."""
+        if not approved:
+            raise ValueError("Explicit approval is required before sending phone outreach.")
+        if not recipient_opted_in:
+            raise ValueError("Recipient opt-in confirmation is required before sending phone outreach.")
+
+        text = message.strip()
+        if not text:
+            raise ValueError("Message cannot be empty.")
+        if len(text) > 1600:
+            raise ValueError("Phone outreach message cannot exceed 1600 characters.")
+
+        lead = self._leads.get_by_key(lead_key)
+        if lead is None:
+            raise LookupError(f"Lead '{lead_key}' was not found.")
+        phone_number = _extract_e164_phone(str(lead.get("phone_or_social") or ""))
+
+        account_sid = self._settings.twilio_account_sid.strip()
+        auth_token = self._settings.twilio_auth_token.strip()
+        sms_from_raw = self._settings.twilio_sms_from.strip()
+        whatsapp_from_raw = self._settings.twilio_whatsapp_from.strip()
+        if not account_sid or not auth_token:
+            raise ValueError("TWILIO_ACCOUNT_SID and TWILIO_AUTH_TOKEN must be configured.")
+        if not sms_from_raw or not whatsapp_from_raw:
+            raise ValueError("TWILIO_SMS_FROM and TWILIO_WHATSAPP_FROM must be configured.")
+        sms_from = _extract_e164_phone(sms_from_raw)
+        whatsapp_from_value = whatsapp_from_raw.removeprefix("whatsapp:")
+        whatsapp_from = f"whatsapp:{_extract_e164_phone(whatsapp_from_value)}"
+
+        claimed_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        claimed = self._leads.claim_for_phone_outreach(
+            lead_key,
+            {
+                "phone_outreach.status": "sending",
+                "phone_outreach.message": text,
+                "phone_outreach.phone_number": phone_number,
+                "phone_outreach.opted_in_confirmed_at": claimed_at,
+                "phone_outreach.claimed_at": claimed_at,
+            },
+        )
+        if claimed is None:
+            raise ValueError("Phone outreach was already attempted or is currently in progress.")
+
+        channels = (
+            ("sms", phone_number, sms_from, ""),
+            (
+                "whatsapp",
+                f"whatsapp:{phone_number}",
+                whatsapp_from,
+                self._settings.twilio_whatsapp_content_sid.strip(),
+            ),
+        )
+        message_ids: dict[str, str] = {}
+        attempted_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        for channel, recipient, sender, content_sid in channels:
+            try:
+                message_ids[channel] = self._send_twilio_message(recipient, sender, text, content_sid)
+            except (HTTPError, URLError, OSError, TimeoutError, ValueError, RuntimeError) as exc:
+                status = "partial" if message_ids else "failed"
+                self._leads.update_fields(
+                    lead_key,
+                    {
+                        "phone_outreach.status": status,
+                        "phone_outreach.channels_sent": list(message_ids),
+                        "phone_outreach.provider_message_ids": message_ids,
+                        "phone_outreach.error": type(exc).__name__,
+                        "phone_outreach.finished_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+                    },
+                )
+                log_event(
+                    logger,
+                    "phone_outreach_send_failed",
+                    level=logging.ERROR,
+                    lead_key=lead_key,
+                    failed_channel=channel,
+                    sent_channels=list(message_ids),
+                    error=type(exc).__name__,
+                )
+                if message_ids:
+                    raise PhoneOutreachSendError(
+                        f"{', '.join(message_ids)} was sent, but {channel} failed. Do not retry; check Twilio first."
+                    ) from exc
+                raise PhoneOutreachSendError(f"Twilio could not send the {channel} message.") from exc
+
+        finished_at = datetime.now(timezone.utc).isoformat(timespec="seconds")
+        self._leads.update_fields(
+            lead_key,
+            {
+                "phone_outreach.status": "sent",
+                "phone_outreach.channels_sent": ["sms", "whatsapp"],
+                "phone_outreach.provider_message_ids": message_ids,
+                "phone_outreach.attempted_at": attempted_at,
+                "phone_outreach.finished_at": finished_at,
+            },
+        )
+        log_event(
+            logger,
+            "phone_outreach_sent",
+            lead_key=lead_key,
+            channels=["sms", "whatsapp"],
+            provider_message_ids=message_ids,
+        )
+        return {
+            "lead_key": lead_key,
+            "business": str(lead.get("name") or ""),
+            "phone_number": phone_number,
+            "status": "sent",
+            "channels_sent": ["sms", "whatsapp"],
+            "provider_message_ids": message_ids,
         }
 
     def check_replies(self) -> dict[str, Any]:

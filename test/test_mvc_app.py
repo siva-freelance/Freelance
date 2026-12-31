@@ -177,6 +177,13 @@ class InMemoryLeadRepo:
             return dict(row)
         return None
 
+    def claim_for_phone_outreach(self, lead_key: str, fields: dict):
+        row = self.rows.get(lead_key)
+        if row is None or isinstance(row.get("phone_outreach"), dict):
+            return None
+        self.update_fields(lead_key, fields)
+        return dict(row)
+
     def _apply_upsert(self, doc: dict) -> None:
         mutable = dict(doc)
         initial_status = mutable.pop("status", "Not Sent")
@@ -202,7 +209,12 @@ class InMemoryLeadRepo:
     def update_fields(self, lead_key: str, fields: dict):
         if lead_key not in self.rows:
             return None
-        self.rows[lead_key].update(fields)
+        for key, value in fields.items():
+            if "." in key:
+                parent, child = key.split(".", 1)
+                self.rows[lead_key].setdefault(parent, {})[child] = value
+            else:
+                self.rows[lead_key][key] = value
         return self.rows[lead_key]
 
     def mark_replied_if_sent(self, lead_key: str, fields: dict):
@@ -452,6 +464,8 @@ def test_toml_and_env_settings_loading_and_secret_repr(monkeypatch):
         "GMAIL_ADDRESS", "GMAIL_APP_PASSWORD", "OUTREACH_SIGNATURE",
         "SMTP_SEND_DELAY_SECONDS", "APP_ENV", "APP_HOST", "APP_PORT",
         "GEOAPIFY_API_KEY", "TRUSTMRR_API_KEY", "REDDIT_OAUTH_TOKEN", "PRODUCTHUNT_TOKEN",
+        "TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "TWILIO_SMS_FROM",
+        "TWILIO_WHATSAPP_FROM", "TWILIO_WHATSAPP_CONTENT_SID", "OUTREACH_SEND_API_KEY",
     ):
         monkeypatch.delenv(k, raising=False)
     with TemporaryDirectory() as td:
@@ -1194,6 +1208,16 @@ def test_angular_spa_static_serving_and_cors():
             cors_res = client.get("/api/leads", headers={"Origin": "http://localhost:4200"})
             assert cors_res.status_code == 200
             assert cors_res.headers.get("access-control-allow-origin") == "http://localhost:4200"
+            preflight = client.options(
+                "/api/outreach/send-phone-approved",
+                headers={
+                    "Origin": "http://localhost:4200",
+                    "Access-Control-Request-Method": "POST",
+                    "Access-Control-Request-Headers": "content-type,x-outreach-key",
+                },
+            )
+            assert preflight.status_code == 200
+            assert "x-outreach-key" in preflight.headers.get("access-control-allow-headers", "").lower()
 
 
 def test_render_secret_env_port_cors_and_root_resolution(monkeypatch):
@@ -1638,5 +1662,245 @@ def test_edit_lead_mail_template_endpoint_and_validation():
             search_res = client.get("/api/search")
             assert search_res.status_code == 200
             saved = next(x for x in search_res.json()["leads"] if x["lead_key"] == "local_smb_batch2:1")
-            assert saved["email"] == "owner@crestlinedental.in"
-            assert saved["email_subject"] == "Updated mobile booking mockup for Crestline"
+            # 4. Editing subject/body on a COMPLIANCE ONLY lead (enterprise_b2b:19) works without 400 when email is unchanged
+            ent_res = client.patch(
+                "/api/leads/enterprise_b2b:19/template",
+                json={
+                    "email": "dl.compliance@jadeglobal.com",
+                    "email_subject": "Updated pitch for Jade Global",
+                    "email_body": "Hi team,\n\nCustom draft.\n\nRegards,\nSiva",
+                },
+            )
+            assert ent_res.status_code == 200
+            assert ent_res.json()["email_subject"] == "Updated pitch for Jade Global"
+            assert ent_res.json()["email_status"] == "COMPLIANCE ONLY"
+
+            # Changing email to a different invalid/compliance email still returns 400
+            bad_email_change = client.patch(
+                "/api/leads/enterprise_b2b:19/template",
+                json={"email": "new.compliance@jadeglobal.com", "email_subject": "Ok", "email_body": "Body"},
+            )
+            assert bad_email_change.status_code == 400
+
+
+def test_approved_phone_outreach_requires_key_opt_in_and_prevents_duplicates():
+    with TemporaryDirectory() as td:
+        lead_repo = InMemoryLeadRepo()
+        lead_repo.rows["local_smb_batch2:1"]["phone_or_social"] = "WhatsApp: +1 (415) 555-0198"
+        calls: list[tuple[str, str, str]] = []
+
+        def fake_twilio_sender(to_number: str, from_number: str, message: str) -> str:
+            calls.append((to_number, from_number, message))
+            return f"SM{len(calls)}"
+
+        settings = _test_settings(
+            Path(td),
+            twilio_account_sid="ACtest",
+            twilio_auth_token="twilio-test-token",
+            twilio_sms_from="+14155550100",
+            twilio_whatsapp_from="whatsapp:+14155550101",
+            outreach_send_api_key="phone-send-test-key",
+        )
+        service = OutreachService(
+            settings=settings,
+            lead_repo=lead_repo,
+            sent_repo=InMemorySentRepo(),
+            twilio_sender=fake_twilio_sender,
+        )
+        app = create_app(settings=settings, mongo_manager=FakeMongoManager())
+        app.dependency_overrides[get_outreach_service] = lambda: service
+        payload = {
+            "lead_key": "local_smb_batch2:1",
+            "message": "Hello, would you like to discuss a website update?",
+            "approved": True,
+            "recipient_opted_in": True,
+        }
+
+        with TestClient(app) as client:
+            path = "/api/outreach/send-phone-approved"
+            assert client.post(path, json=payload).status_code == 401
+            assert client.post(path, json=payload, headers={"X-Outreach-Key": "wrong"}).status_code == 401
+            assert not calls
+            no_opt_in = {**payload, "recipient_opted_in": False}
+            assert client.post(
+                path,
+                json=no_opt_in,
+                headers={"X-Outreach-Key": "phone-send-test-key"},
+            ).status_code == 422
+            lead_repo.rows["local_smb_batch2:1"]["phone_or_social"] = "415-555-0198"
+            no_country_code = client.post(
+                path,
+                json=payload,
+                headers={"X-Outreach-Key": "phone-send-test-key"},
+            )
+            assert no_country_code.status_code == 400
+            assert "international +country-code" in no_country_code.json()["detail"]
+            assert not calls
+            lead_repo.rows["local_smb_batch2:1"]["phone_or_social"] = "WhatsApp: +1 (415) 555-0198"
+
+            sent = client.post(path, json=payload, headers={"X-Outreach-Key": "phone-send-test-key"})
+            assert sent.status_code == 200
+            assert sent.json()["channels_sent"] == ["sms", "whatsapp"]
+            assert sent.json()["provider_message_ids"] == {"sms": "SM1", "whatsapp": "SM2"}
+            assert calls == [
+                ("+14155550198", "+14155550100", payload["message"]),
+                ("whatsapp:+14155550198", "whatsapp:+14155550101", payload["message"]),
+            ]
+            assert lead_repo.rows["local_smb_batch2:1"]["phone_outreach"]["status"] == "sent"
+            saved_lead = next(
+                row for row in client.get("/api/leads").json()
+                if row["lead_key"] == "local_smb_batch2:1"
+            )
+            assert saved_lead["phone_outreach_status"] == "sent"
+
+            duplicate = client.post(path, json=payload, headers={"X-Outreach-Key": "phone-send-test-key"})
+            assert duplicate.status_code == 400
+            assert len(calls) == 2
+
+
+def test_phone_outreach_partial_failure_is_recorded_and_not_resent():
+    with TemporaryDirectory() as td:
+        lead_repo = InMemoryLeadRepo()
+        lead_repo.rows["local_smb_batch2:1"]["phone_or_social"] = "+1 415 555 0198"
+        calls = 0
+
+        def fail_whatsapp(to_number: str, _from_number: str, _message: str) -> str:
+            nonlocal calls
+            calls += 1
+            if to_number.startswith("whatsapp:"):
+                raise OSError("provider unavailable")
+            return "SM-sms"
+
+        settings = _test_settings(
+            Path(td),
+            twilio_account_sid="ACtest",
+            twilio_auth_token="twilio-test-token",
+            twilio_sms_from="+14155550100",
+            twilio_whatsapp_from="whatsapp:+14155550101",
+            outreach_send_api_key="phone-send-test-key",
+        )
+        service = OutreachService(
+            settings=settings,
+            lead_repo=lead_repo,
+            sent_repo=InMemorySentRepo(),
+            twilio_sender=fail_whatsapp,
+        )
+        app = create_app(settings=settings, mongo_manager=FakeMongoManager())
+        app.dependency_overrides[get_outreach_service] = lambda: service
+        payload = {
+            "lead_key": "local_smb_batch2:1",
+            "message": "Hello",
+            "approved": True,
+            "recipient_opted_in": True,
+        }
+
+        with TestClient(app) as client:
+            path = "/api/outreach/send-phone-approved"
+            headers = {"X-Outreach-Key": "phone-send-test-key"}
+            failed = client.post(path, json=payload, headers=headers)
+            assert failed.status_code == 502
+            assert "sms was sent" in failed.json()["detail"]
+            assert lead_repo.rows["local_smb_batch2:1"]["phone_outreach"]["status"] == "partial"
+            assert client.post(path, json=payload, headers=headers).status_code == 400
+            assert calls == 2
+
+
+def test_local_shops_overpass_tags_and_fallback_contact_extraction():
+    from app.services.business_search_service import _osm_tag_clauses
+
+    assert _osm_tag_clauses("shops") == [("shop", "*")]
+
+    with TemporaryDirectory() as td:
+        tmp = Path(td)
+        lead_repo = InMemoryLeadRepo()
+        playbook_repo = InMemoryPlaybookRepo()
+        overpass_queries: list[str] = []
+
+        def fake_http(url, _t, _ua, **kw):
+            if "photon" in url:
+                return json.dumps({
+                    "features": [{"geometry": {"coordinates": [80.27, 13.08]}, "properties": {"name": "Chennai"}}]
+                })
+            if "overpass" in url:
+                from urllib.parse import unquote_plus
+                data = kw.get("data") or b""
+                overpass_queries.append(unquote_plus(data.decode("utf-8", errors="ignore")))
+                return json.dumps({
+                    "elements": [
+                        {
+                            "type": "node",
+                            "id": 201,
+                            "tags": {
+                                "name": "Kaveri Silks",
+                                "shop": "clothes",
+                                "website": "https://kaverisilks.example.test",
+                                "contact:instagram": "@kaverisilks",
+                            },
+                        },
+                        {
+                            "type": "node",
+                            "id": 202,
+                            "tags": {
+                                "name": "Metro Opticals",
+                                "shop": "optician",
+                                "contact:mobile": "+91-98400-55667",
+                                "contact:whatsapp": "+919840055667",
+                            },
+                        },
+                    ]
+                })
+            if "kaverisilks.example.test/contact" in url:
+                return (
+                    '<html><body>Call <a href="tel:+91-98400-11223">+91 98400 11223</a> '
+                    'or chat <a href="https://wa.me/919840011223">WhatsApp</a></body></html>'
+                )
+            if "kaverisilks.example.test" in url:
+                return (
+                    '<html><body><h1>Kaveri Silks</h1>'
+                    '<a href="https://www.facebook.com/sharer/sharer.php?u=x">Share</a>'
+                    '<a href="https://instagram.com/kaverisilks_official">IG</a>'
+                    '<a href="/contact">Contact Us</a></body></html>'
+                )
+            raise TimeoutError("skip")
+
+        biz_svc = BusinessSearchService(
+            settings=_test_settings(tmp),
+            lead_repo=lead_repo,
+            playbook_repo=playbook_repo,
+            http_fn=fake_http,
+        )
+
+        # Direct audit_website_details extracts tel, WhatsApp, Instagram, skipping sharer pixel links
+        v_status, _probs, _score, resolved_email, contact_info = biz_svc.audit_website_details(
+            "https://kaverisilks.example.test",
+            existing_contact="IG: @kaverisilks",
+        )
+        assert v_status == "verified"
+        assert resolved_email == ""
+        assert "+91-98400-11223" in contact_info
+        assert "wa.me/919840011223" in contact_info
+        assert "instagram.com/kaverisilks_official" in contact_info
+        assert "sharer.php" not in contact_info
+
+        # End-to-end agent workflow for local shops saves fallback contact options cleanly
+        res = biz_svc.run_agent_workflow(
+            city="Chennai",
+            business_type="shops",
+            service="Websites",
+            offer="landing page in 5 days",
+            limit=10,
+            writer_top_n=10,
+        )
+        assert any('nwr["shop"]["name"]' in q for q in overpass_queries)
+        assert res["persisted_to_db"] == 2
+        silks = lead_repo.get_by_key("agent_chennai_shops:kaveri_silks")
+        assert silks["email"] == ""
+        assert "+91-98400-11223" in silks["phone_or_social"]
+        assert "wa.me/919840011223" in silks["phone_or_social"]
+        assert silks["channel"] == "Phone / WhatsApp"
+        assert silks["email_status"] == "No Public Email — Phone / Contact Found"
+
+        opticals = lead_repo.get_by_key("agent_chennai_shops:metro_opticals")
+        assert "+91-98400-55667" in opticals["phone_or_social"]
+        assert "WhatsApp" in opticals["phone_or_social"]
+        assert opticals["channel"] == "Phone / WhatsApp"

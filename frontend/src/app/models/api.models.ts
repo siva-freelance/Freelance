@@ -51,6 +51,16 @@ export interface Lead {
   day7_followup: string;
   reply_notes: string;
   next_step: string;
+  phone_outreach_status?: string;
+}
+
+export interface PhoneOutreachResponse {
+  lead_key: string;
+  business: string;
+  phone_number: string;
+  status: 'sent';
+  channels_sent: Array<'sms' | 'whatsapp'>;
+  provider_message_ids: Record<string, string>;
 }
 
 export interface JobProposal {

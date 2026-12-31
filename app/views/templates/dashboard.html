@@ -418,6 +418,7 @@
       <div class="grid-2">
         <div class="card">
           <h3 style="margin-top:0;">Evaluate Problem via TrustMRR + Flippa + IdeaBrowser</h3>
+          <div class="sub" style="margin-bottom:8px;">Leave the fields blank to generate an idea automatically.</div>
           <div class="field"><label>Step 1: Problem You Keep Noticing</label><textarea id="ideaProblem" placeholder="e.g. Dental clinics lose 30% of after-hours WhatsApp leads"></textarea></div>
           <div class="grid-2" style="gap:8px; margin-top:8px;">
             <div class="field"><label>Category</label><select id="ideaCategory"><option>SaaS</option><option>AI Automation</option><option>Micro-Tool</option><option>Agency Productized</option></select></div>
@@ -846,6 +847,31 @@
         card.appendChild(top);
         card.appendChild(el('div', { className: 'sub', style: 'margin-top:4px;' }, p.reason));
         if (p.proposal_body) card.appendChild(el('pre', {}, p.proposal_body));
+        const actions = el('div', { className: 'actions', style: 'margin-top:8px;' });
+        if (p.proposal_body) {
+          const copyBtn = el('button', { className: 'sm primary' }, 'Copy Application Code');
+          copyBtn.onclick = async () => {
+            try {
+              await navigator.clipboard.writeText(p.proposal_body);
+              showConsole({ copied: true, title: p.title });
+            } catch (err) {
+              showConsole({ error: 'Clipboard access is unavailable in this browser.' });
+            }
+          };
+          actions.appendChild(copyBtn);
+        }
+        const statusSelect = el('select', { style: 'width:150px;' });
+        for (const status of ['draft', 'ready', 'applied', 'rejected', 'skipped']) {
+          const opt = el('option', { value: status }, status);
+          opt.selected = p.status === status;
+          statusSelect.appendChild(opt);
+        }
+        statusSelect.onchange = async () => {
+          const updated = await runAction(`/api/jobs/proposals/${encodeURIComponent(p.project_url)}`, 'PATCH', { status: statusSelect.value });
+          if (updated) Object.assign(p, updated);
+        };
+        actions.appendChild(statusSelect);
+        card.appendChild(actions);
         box.appendChild(card);
       });
     }
@@ -972,7 +998,7 @@
 
     function openDraftModal(lead) {
       document.getElementById('modalTitle').textContent = `${lead.name} — Mail Template`;
-      document.getElementById('modalMeta').textContent = `Key: ${lead.lead_key} · Status: ${lead.status}`;
+      document.getElementById('modalMeta').textContent = `Key: ${lead.lead_key} · Status: ${lead.status} · Contact: ${lead.phone_or_social || 'None'}`;
       const emailInput = document.getElementById('modalEmail');
       const subjInput = document.getElementById('modalSubject');
       const bodyInput = document.getElementById('modalBody');
@@ -1048,12 +1074,13 @@
 
     async function submitIdea() {
       const skills = document.getElementById('ideaSkills').value.split(',').map(s => s.trim()).filter(Boolean);
-      const data = await runAction('/api/getIdea', 'POST', {
-        problem: document.getElementById('ideaProblem').value,
+      const problem = document.getElementById('ideaProblem').value.trim();
+      const data = await runAction('/api/getIdea', 'POST', problem ? {
+        problem,
         category: document.getElementById('ideaCategory').value,
         skills,
         target_mrr_usd: Number(document.getElementById('ideaMrr').value || 2000),
-      });
+      } : {});
       if (data) {
         const idx = STATE.ideas.findIndex(i => i.idea_key === data.idea_key);
         if (idx >= 0) STATE.ideas[idx] = data;
